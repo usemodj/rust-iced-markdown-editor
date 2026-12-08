@@ -1,7 +1,7 @@
 # Markdown Studio
 
 Rust와 Iced로 만든 블록형 인라인 마크다운 편집기입니다.
-CozySoft 로고가 창과 Windows 실행 파일의 아이콘으로 포함되어 있습니다.
+
 
 ## 실행
 
