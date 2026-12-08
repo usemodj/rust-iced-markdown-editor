@@ -1,0 +1,940 @@
+use std::{
+    io::BufReader,
+    path::{Path, PathBuf},
+};
+
+use iced::{
+    Alignment, Element, Font, Length, Task, Theme, color,
+    widget::{
+        button, column, container, image, markdown, mouse_area, row, scrollable, text, text_editor,
+        tooltip,
+    },
+};
+use iced_fonts::codicon;
+use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
+
+use crate::files;
+
+#[derive(Debug, Clone)]
+pub enum Message {
+    Select(usize),
+    Edit(text_editor::Action),
+    Finish,
+    SaveAttachment(String),
+    OpenAttachment(String),
+}
+
+#[derive(Debug, Clone, Copy)]
+pub enum Format {
+    Heading1,
+    Heading2,
+    Bold,
+    Italic,
+    Strikethrough,
+    BulletList,
+    NumberedList,
+    Quote,
+    InlineCode,
+    CodeBlock,
+    Link,
+}
+
+struct Attachment {
+    destination: String,
+    label: String,
+    image: bool,
+    preview: Option<Result<image::Handle, String>>,
+}
+
+struct Block {
+    source: String,
+    rendered: Vec<markdown::Item>,
+    attachment: Option<Attachment>,
+}
+
+impl Block {
+    fn new(source: String) -> Self {
+        let attachment = parse_attachment(&source);
+        let rendered = if requires_source_view(&source) {
+            Vec::new()
+        } else {
+            markdown::parse(&source).collect()
+        };
+        Self {
+            source,
+            rendered,
+            attachment,
+        }
+    }
+
+    fn load_preview(&mut self, document: &Path) {
+        if let Some(attachment) = &mut self.attachment
+            && attachment.image
+        {
+            attachment.preview = Some(load_preview(document, &attachment.destination));
+        }
+    }
+}
+
+fn parse_attachment(source: &str) -> Option<Attachment> {
+    let events: Vec<_> = Parser::new_ext(source, parser_options()).collect();
+    if events.len() < 4
+        || !matches!(events.first(), Some(Event::Start(Tag::Paragraph)))
+        || !matches!(events.last(), Some(Event::End(TagEnd::Paragraph)))
+    {
+        return None;
+    }
+    let (destination, image, ending) = match &events[1] {
+        Event::Start(Tag::Image { dest_url, .. }) => (dest_url.to_string(), true, TagEnd::Image),
+        Event::Start(Tag::Link { dest_url, .. }) => (dest_url.to_string(), false, TagEnd::Link),
+        _ => return None,
+    };
+    if !destination.starts_with("attachments/")
+        || events[events.len() - 2] != Event::End(ending)
+        || events[2..events.len() - 2]
+            .iter()
+            .any(|event| matches!(event, Event::End(TagEnd::Link | TagEnd::Image)))
+    {
+        return None;
+    }
+    let label = events[2..events.len() - 2]
+        .iter()
+        .filter_map(|event| match event {
+            Event::Text(text) | Event::Code(text) => Some(text.as_ref()),
+            _ => None,
+        })
+        .collect();
+    Some(Attachment {
+        destination,
+        label,
+        image,
+        preview: None,
+    })
+}
+
+fn load_preview(document: &Path, destination: &str) -> Result<image::Handle, String> {
+    let file = files::read_attachment(document, destination).map_err(|error| error.to_string())?;
+    let mut reader = ::image::ImageReader::new(BufReader::new(file))
+        .with_guessed_format()
+        .map_err(|error| error.to_string())?;
+    let mut limits = ::image::Limits::default();
+    limits.max_image_width = Some(4096);
+    limits.max_image_height = Some(4096);
+    limits.max_alloc = Some(64 * 1024 * 1024);
+    reader.limits(limits);
+    let pixels = reader
+        .decode()
+        .map_err(|error| error.to_string())?
+        .to_rgba8();
+    Ok(image::Handle::from_rgba(
+        pixels.width(),
+        pixels.height(),
+        pixels.into_raw(),
+    ))
+}
+
+fn parser_options() -> Options {
+    Options::ENABLE_TABLES | Options::ENABLE_TASKLISTS | Options::ENABLE_STRIKETHROUGH
+}
+
+fn requires_source_view(source: &str) -> bool {
+    let mut depth = 0usize;
+    let mut covered = 0usize;
+    for (event, range) in Parser::new_ext(source, parser_options()).into_offset_iter() {
+        if depth == 0 && !matches!(event, Event::End(_)) {
+            if range.start > covered && !source[covered..range.start].trim().is_empty() {
+                return true;
+            }
+            covered = covered.max(range.end);
+        }
+        if matches!(
+            event,
+            Event::Html(_)
+                | Event::InlineHtml(_)
+                | Event::Start(Tag::Image { .. })
+                | Event::FootnoteReference(_)
+                | Event::Start(Tag::FootnoteDefinition(_))
+        ) {
+            return true;
+        }
+        match event {
+            Event::Start(_) => depth += 1,
+            Event::End(_) => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+    }
+    !source[covered..].trim().is_empty()
+}
+
+pub struct InlineEditor {
+    blocks: Vec<Block>,
+    active: Option<usize>,
+    content: text_editor::Content,
+    document_path: Option<PathBuf>,
+}
+
+impl InlineEditor {
+    pub fn new(source: &str) -> Self {
+        Self {
+            blocks: split_blocks(source),
+            active: None,
+            content: text_editor::Content::new(),
+            document_path: None,
+        }
+    }
+
+    pub fn set_document_path(&mut self, path: PathBuf) {
+        self.document_path = Some(path);
+        self.load_previews();
+    }
+
+    fn load_previews(&mut self) {
+        if let Some(path) = &self.document_path {
+            for block in &mut self.blocks {
+                block.load_preview(path);
+            }
+        }
+    }
+
+    fn with_attachment(&self, markdown: &str) -> String {
+        let mut source = self.markdown();
+        let newline = if source.contains("\r\n") {
+            "\r\n"
+        } else {
+            "\n"
+        };
+        if !source.is_empty() {
+            if !source.ends_with('\n') {
+                source.push_str(newline);
+            }
+            if !(source.ends_with("\n\n") || source.ends_with("\r\n\r\n")) {
+                source.push_str(newline);
+            }
+        }
+        source.push_str(markdown);
+        source.push_str(newline);
+        source
+    }
+
+    pub fn can_append_attachment(&self) -> bool {
+        split_blocks(&self.with_attachment("[file](attachments/file)"))
+            .last()
+            .is_some_and(|block| block.attachment.is_some())
+    }
+
+    pub fn append_attachment(&mut self, markdown: &str) -> Result<(), &'static str> {
+        let source = self.with_attachment(markdown);
+        let blocks = split_blocks(&source);
+        if !blocks
+            .last()
+            .is_some_and(|block| block.attachment.is_some())
+        {
+            return Err("첨부 링크를 별도 블록으로 추가할 수 없습니다.");
+        }
+        self.blocks = blocks;
+        self.active = None;
+        self.load_previews();
+        Ok(())
+    }
+
+    pub fn markdown(&self) -> String {
+        let mut result = String::new();
+        for (index, block) in self.blocks.iter().enumerate() {
+            if self.active == Some(index) {
+                result.push_str(&self.content.text());
+            } else {
+                result.push_str(&block.source);
+            }
+        }
+        result
+    }
+
+    pub fn is_editing(&self) -> bool {
+        self.active.is_some()
+    }
+
+    pub fn format(&mut self, format: Format) -> Result<Task<Message>, &'static str> {
+        if !self.is_editing() {
+            return Err("먼저 문서의 블록을 선택해 편집해 주세요.");
+        }
+
+        let cursor = self.content.cursor();
+        let mut start = cursor.position;
+        let mut end = cursor.selection.unwrap_or(start);
+        if (start.line, start.column) > (end.line, end.column) {
+            std::mem::swap(&mut start, &mut end);
+        }
+        let source = self.content.text();
+        let offset = |position: text_editor::Position| -> Option<usize> {
+            let mut offset = 0;
+            for index in 0..position.line {
+                let line = self.content.line(index)?;
+                offset += line.text.len() + line.ending.as_str().len();
+            }
+            let line = self.content.line(position.line)?;
+            if position.column > line.text.len() || !line.text.is_char_boundary(position.column) {
+                return None;
+            }
+            Some(offset + position.column)
+        };
+        let start_offset = offset(start).ok_or("편집 위치를 확인할 수 없습니다.")?;
+        let end_offset = offset(end).ok_or("편집 위치를 확인할 수 없습니다.")?;
+
+        let (replace_start, replace_end, replacement, selection_start, selection_end) = match format
+        {
+            Format::CodeBlock => {
+                if end.line > start.line && end.column == 0 {
+                    end.line -= 1;
+                }
+                let first = offset(text_editor::Position {
+                    line: start.line,
+                    column: 0,
+                })
+                .ok_or("편집 위치를 확인할 수 없습니다.")?;
+                let last_line = self
+                    .content
+                    .line(end.line)
+                    .ok_or("편집 위치를 확인할 수 없습니다.")?;
+                let last = offset(text_editor::Position {
+                    line: end.line,
+                    column: last_line.text.len(),
+                })
+                .ok_or("편집 위치를 확인할 수 없습니다.")?;
+                if Parser::new_ext(&source, parser_options())
+                    .into_offset_iter()
+                    .any(|(event, range)| {
+                        matches!(event, Event::Start(Tag::CodeBlock(_)))
+                            && first < range.end
+                            && last >= range.start
+                    })
+                {
+                    return Err("기존 코드 블록 안에는 코드 블록을 추가할 수 없습니다.");
+                }
+                let newline = self
+                    .content
+                    .lines()
+                    .map(|line| line.ending.as_str())
+                    .find(|ending| !ending.is_empty())
+                    .unwrap_or("\n");
+                let code = &source[first..last];
+                let longest = code
+                    .split(|character| character != '`')
+                    .map(str::len)
+                    .max()
+                    .unwrap_or(0);
+                let fence = "`".repeat((longest + 1).max(3));
+                let prefix = format!("{fence}{newline}");
+                let selection_start = start_offset + prefix.len();
+                let selection_end = end_offset.min(last) + prefix.len();
+                (
+                    first,
+                    last,
+                    format!("{prefix}{code}{newline}{fence}"),
+                    selection_start,
+                    selection_end,
+                )
+            }
+            Format::Heading1
+            | Format::Heading2
+            | Format::BulletList
+            | Format::NumberedList
+            | Format::Quote => {
+                if end.line > start.line && end.column == 0 {
+                    end.line -= 1;
+                }
+                let first = offset(text_editor::Position {
+                    line: start.line,
+                    column: 0,
+                })
+                .ok_or("편집 위치를 확인할 수 없습니다.")?;
+                let last_line = self
+                    .content
+                    .line(end.line)
+                    .ok_or("편집 위치를 확인할 수 없습니다.")?;
+                let last = offset(text_editor::Position {
+                    line: end.line,
+                    column: last_line.text.len(),
+                })
+                .ok_or("편집 위치를 확인할 수 없습니다.")?;
+                let mut replacement = String::new();
+                let mut first_prefix_length = 0;
+                let mut prefix_length = 0;
+                for index in start.line..=end.line {
+                    let line = self
+                        .content
+                        .line(index)
+                        .ok_or("편집 위치를 확인할 수 없습니다.")?;
+                    let prefix = match format {
+                        Format::Heading1 => "# ".to_owned(),
+                        Format::Heading2 => "## ".to_owned(),
+                        Format::BulletList => "- ".to_owned(),
+                        Format::NumberedList => format!("{}. ", index - start.line + 1),
+                        Format::Quote => "> ".to_owned(),
+                        _ => unreachable!(),
+                    };
+                    if index == start.line {
+                        first_prefix_length = prefix.len();
+                    }
+                    prefix_length += prefix.len();
+                    replacement.push_str(&prefix);
+                    replacement.push_str(&line.text);
+                    if index < end.line {
+                        replacement.push_str(line.ending.as_str());
+                    }
+                }
+                (
+                    first,
+                    last,
+                    replacement,
+                    start_offset + first_prefix_length,
+                    end_offset + prefix_length,
+                )
+            }
+            _ => {
+                let selected = if start_offset == end_offset {
+                    match format {
+                        Format::InlineCode => "코드",
+                        Format::Link => "링크 텍스트",
+                        _ => "텍스트",
+                    }
+                } else {
+                    &source[start_offset..end_offset]
+                };
+                let selected = if matches!(format, Format::Link) {
+                    selected
+                        .replace('\\', "\\\\")
+                        .replace('[', "\\[")
+                        .replace(']', "\\]")
+                } else {
+                    selected.to_owned()
+                };
+                let (prefix, suffix) = match format {
+                    Format::Bold => ("**".to_owned(), "**".to_owned()),
+                    Format::Italic => ("*".to_owned(), "*".to_owned()),
+                    Format::Strikethrough => ("~~".to_owned(), "~~".to_owned()),
+                    Format::InlineCode => {
+                        let longest = selected
+                            .split(|character| character != '`')
+                            .map(str::len)
+                            .max()
+                            .unwrap_or(0);
+                        let fence = "`".repeat(longest + 1);
+                        let padding = if selected.starts_with('`') || selected.ends_with('`') {
+                            " "
+                        } else {
+                            ""
+                        };
+                        (format!("{fence}{padding}"), format!("{padding}{fence}"))
+                    }
+                    Format::Link => ("[".to_owned(), "](https://example.com)".to_owned()),
+                    _ => unreachable!(),
+                };
+                let selected_start = start_offset + prefix.len();
+                let selected_end = selected_start + selected.len();
+                (
+                    start_offset,
+                    end_offset,
+                    format!("{prefix}{selected}{suffix}"),
+                    selected_start,
+                    selected_end,
+                )
+            }
+        };
+        let mut result = source;
+        result.replace_range(replace_start..replace_end, &replacement);
+        let mut content = text_editor::Content::with_text(&result);
+        let position_at = |offset: usize| -> Option<text_editor::Position> {
+            let mut remaining = offset;
+            for (index, line) in content.lines().enumerate() {
+                if remaining <= line.text.len() {
+                    return Some(text_editor::Position {
+                        line: index,
+                        column: remaining,
+                    });
+                }
+                remaining = remaining.checked_sub(line.text.len() + line.ending.as_str().len())?;
+            }
+            None
+        };
+        let selection = position_at(selection_start).ok_or("편집 위치를 확인할 수 없습니다.")?;
+        let position = position_at(selection_end).ok_or("편집 위치를 확인할 수 없습니다.")?;
+        content.move_to(text_editor::Cursor {
+            position,
+            selection: (selection_start != selection_end).then_some(selection),
+        });
+        self.content = content;
+        Ok(iced::widget::operation::focus("inline-markdown-editor"))
+    }
+
+    pub fn update(&mut self, message: Message) -> Task<Message> {
+        match message {
+            Message::Edit(action) => {
+                if self.active.is_some() {
+                    self.content.perform(action);
+                }
+            }
+            Message::Finish => {
+                self.blocks = split_blocks(&self.markdown());
+                self.active = None;
+                self.load_previews();
+            }
+            Message::Select(index) => {
+                if index >= self.blocks.len() || self.active == Some(index) {
+                    return Task::none();
+                }
+                let mut offset = 0;
+                for (i, block) in self.blocks.iter().enumerate().take(index) {
+                    offset += if self.active == Some(i) {
+                        self.content.text().len()
+                    } else {
+                        block.source.len()
+                    };
+                }
+                self.blocks = split_blocks(&self.markdown());
+                self.load_previews();
+                let mut position = 0;
+                let mut selected = self.blocks.len() - 1;
+                for (i, block) in self.blocks.iter().enumerate() {
+                    let end = position + block.source.len();
+                    if offset < end || (offset == position && block.source.is_empty()) {
+                        selected = i;
+                        break;
+                    }
+                    position = end;
+                }
+                self.content = text_editor::Content::with_text(&self.blocks[selected].source);
+                self.active = Some(selected);
+                return iced::widget::operation::focus("inline-markdown-editor");
+            }
+            Message::SaveAttachment(_) | Message::OpenAttachment(_) => {}
+        }
+        Task::none()
+    }
+
+    pub fn view(&self) -> Element<'_, Message> {
+        let mut document = column![].spacing(6).padding([16, 24]).width(Length::Fill);
+        for (index, block) in self.blocks.iter().enumerate() {
+            if self.active == Some(index) {
+                let height = (self.content.line_count().clamp(2, 20) as f32 * 25.0) + 32.0;
+                let editor = text_editor(&self.content)
+                    .id("inline-markdown-editor")
+                    .on_action(Message::Edit)
+                    .placeholder("마크다운을 입력하세요")
+                    .font(Font::with_name("Malgun Gothic"))
+                    .size(16)
+                    .padding(12)
+                    .height(height);
+                document = document.push(
+                    column![
+                        row![
+                            text("선택한 블록의 마크다운 원문").size(13),
+                            button("편집 완료").on_press(Message::Finish)
+                        ]
+                        .spacing(12),
+                        editor
+                    ]
+                    .spacing(6),
+                );
+            } else {
+                if let Some(attachment) = &block.attachment {
+                    let mut preview = column![].spacing(8);
+                    if attachment.image {
+                        match &attachment.preview {
+                            Some(Ok(handle)) => {
+                                preview = preview.push(
+                                    container(
+                                        image(handle.clone())
+                                            .width(Length::Shrink)
+                                            .height(Length::Shrink),
+                                    )
+                                    .max_width(600)
+                                    .max_height(400),
+                                );
+                            }
+                            Some(Err(error)) => {
+                                preview = preview
+                                    .push(text(format!("이미지 미리보기 실패: {error}")).size(14));
+                            }
+                            None => {
+                                preview = preview
+                                    .push(text("이미지 미리보기를 사용할 수 없습니다.").size(14));
+                            }
+                        }
+                    }
+                    preview = preview.push(
+                        row![
+                            container(
+                                tooltip(
+                                    button(
+                                        text(&attachment.label).size(14).color(color!(0x4fc1ff)),
+                                    )
+                                    .padding([4, 0])
+                                    .style(button::text)
+                                    .on_press(
+                                        Message::OpenAttachment(attachment.destination.clone())
+                                    ),
+                                    text("기본 앱에서 열기").size(12),
+                                    tooltip::Position::Bottom,
+                                )
+                                .gap(4)
+                                .style(container::rounded_box)
+                            )
+                            .width(Length::Fill),
+                            attachment_button(
+                                codicon::save_as(),
+                                "다른 이름으로 저장",
+                                Message::SaveAttachment(attachment.destination.clone()),
+                            ),
+                            attachment_button(codicon::edit(), "원문 편집", Message::Select(index))
+                        ]
+                        .spacing(4)
+                        .align_y(Alignment::Center),
+                    );
+                    document =
+                        document.push(container(preview).width(Length::Fill).padding([8, 12]));
+                    continue;
+                }
+                let rendered: Element<'_, Message> = if block.rendered.is_empty() {
+                    let label = if block.source.trim().is_empty() {
+                        "빈 문서 — 여기를 눌러 입력하세요"
+                    } else {
+                        &block.source
+                    };
+                    text(label).size(16).into()
+                } else {
+                    markdown::view(&block.rendered, Theme::Dark)
+                        .map(move |_| Message::Select(index))
+                };
+                document = document.push(
+                    mouse_area(container(rendered).width(Length::Fill).padding([8, 12]))
+                        .on_press(Message::Select(index)),
+                );
+            }
+        }
+        scrollable(document).height(Length::Fill).into()
+    }
+}
+
+fn attachment_button(
+    icon: iced::widget::Text<'static>,
+    label: &'static str,
+    message: Message,
+) -> Element<'static, Message> {
+    tooltip(
+        button(icon.size(16))
+            .on_press(message)
+            .padding(4)
+            .style(|_, status| crate::chrome_button_style(status, false)),
+        text(label).size(12),
+        tooltip::Position::Bottom,
+    )
+    .gap(4)
+    .style(container::rounded_box)
+    .into()
+}
+
+fn split_blocks(source: &str) -> Vec<Block> {
+    let mut starts = vec![0];
+    let mut depth = 0usize;
+    for (event, range) in Parser::new_ext(source, parser_options()).into_offset_iter() {
+        if depth == 0 && !matches!(event, Event::End(_)) && range.start > *starts.last().unwrap() {
+            starts.push(range.start);
+        }
+        match event {
+            Event::Start(_) => depth += 1,
+            Event::End(_) => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+    }
+    starts
+        .iter()
+        .enumerate()
+        .map(|(index, start)| {
+            let end = starts.get(index + 1).copied().unwrap_or(source.len());
+            Block::new(source[*start..end].to_owned())
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    fn select_range(editor: &mut InlineEditor, start: (usize, usize), end: (usize, usize)) {
+        editor.content.move_to(text_editor::Cursor {
+            position: text_editor::Position {
+                line: end.0,
+                column: end.1,
+            },
+            selection: Some(text_editor::Position {
+                line: start.0,
+                column: start.1,
+            }),
+        });
+    }
+
+    #[test]
+    fn formatting_wraps_selected_unicode_and_keeps_other_blocks_unchanged() {
+        let mut editor = InlineEditor::new("안녕 세상\r\n\r\n다음\r\n");
+        assert!(editor.format(Format::Bold).is_err());
+        let _ = editor.update(Message::Select(0));
+        select_range(&mut editor, (0, 7), (0, 13));
+        let _ = editor.format(Format::Bold).unwrap();
+        assert_eq!(editor.markdown(), "안녕 **세상**\r\n\r\n다음\r\n");
+        assert_eq!(editor.content.selection().as_deref(), Some("세상"));
+        let _ = editor.update(Message::Finish);
+        assert_eq!(editor.markdown(), "안녕 **세상**\r\n\r\n다음\r\n");
+    }
+
+    #[test]
+    fn formatting_selected_lines_preserves_crlf_and_excludes_endpoint_line() {
+        let mut editor = InlineEditor::new("첫줄\r\n둘째\r\n셋째\r\n");
+        let _ = editor.update(Message::Select(0));
+        select_range(&mut editor, (2, 0), (0, 3));
+        let _ = editor.format(Format::NumberedList).unwrap();
+        assert_eq!(editor.markdown(), "1. 첫줄\r\n2. 둘째\r\n셋째\r\n");
+        assert_eq!(editor.content.selection().as_deref(), Some("줄\n2. 둘째\n"));
+    }
+
+    #[test]
+    fn formatting_inserts_selected_placeholder_and_escapes_link_text() {
+        let mut editor = InlineEditor::new("");
+        let _ = editor.update(Message::Select(0));
+        let _ = editor.format(Format::Link).unwrap();
+        assert_eq!(editor.markdown(), "[링크 텍스트](https://example.com)");
+        assert_eq!(editor.content.selection().as_deref(), Some("링크 텍스트"));
+        editor.content = text_editor::Content::with_text("a [한글] b");
+        select_range(&mut editor, (0, 2), (0, 10));
+        let _ = editor.format(Format::Link).unwrap();
+        assert_eq!(editor.markdown(), r"a [\[한글\]](https://example.com) b");
+    }
+
+    #[test]
+    fn inline_code_uses_fence_longer_than_selected_backticks() {
+        let mut editor = InlineEditor::new("`value`");
+        let _ = editor.update(Message::Select(0));
+        select_range(&mut editor, (0, 0), (0, 7));
+        let _ = editor.format(Format::InlineCode).unwrap();
+        assert_eq!(editor.markdown(), "`` `value` ``");
+    }
+
+    #[test]
+    fn code_block_wraps_selected_lines_and_preserves_line_endings() {
+        let mut editor = InlineEditor::new("첫줄\r\n둘째\r\n셋째\r\n");
+        let _ = editor.update(Message::Select(0));
+        select_range(&mut editor, (2, 0), (0, 3));
+        let _ = editor.format(Format::CodeBlock).unwrap();
+        assert_eq!(editor.markdown(), "```\r\n첫줄\r\n둘째\r\n```\r\n셋째\r\n");
+        assert_eq!(editor.content.selection().as_deref(), Some("줄\n둘째"));
+        let _ = editor.update(Message::Finish);
+        assert!(
+            Parser::new(&editor.markdown())
+                .any(|event| matches!(event, Event::Start(Tag::CodeBlock(_))))
+        );
+    }
+
+    #[test]
+    fn code_block_allows_typing_in_empty_line() {
+        let mut editor = InlineEditor::new("");
+        let _ = editor.update(Message::Select(0));
+        let _ = editor.format(Format::CodeBlock).unwrap();
+        assert!(editor.content.selection().is_none());
+        editor
+            .content
+            .perform(text_editor::Action::Edit(text_editor::Edit::Insert('A')));
+        assert_eq!(editor.markdown(), "```\nA\n```");
+    }
+
+    #[test]
+    fn code_block_uses_longer_fence_and_rejects_nesting() {
+        let mut editor = InlineEditor::new("text ``` more");
+        let _ = editor.update(Message::Select(0));
+        let _ = editor.format(Format::CodeBlock).unwrap();
+        assert_eq!(editor.markdown(), "````\ntext ``` more\n````");
+        let original = editor.markdown();
+        let _ = editor.update(Message::Finish);
+        let _ = editor.update(Message::Select(0));
+        assert!(editor.format(Format::CodeBlock).is_err());
+        assert_eq!(editor.markdown(), original);
+    }
+
+    #[test]
+    fn line_prefix_keeps_caret_after_marker_when_nothing_is_selected() {
+        let mut editor = InlineEditor::new("");
+        let _ = editor.update(Message::Select(0));
+        let _ = editor.format(Format::Heading1).unwrap();
+        assert!(editor.content.selection().is_none());
+        editor
+            .content
+            .perform(text_editor::Action::Edit(text_editor::Edit::Insert('A')));
+        assert_eq!(editor.markdown(), "# A");
+    }
+
+    #[test]
+    fn splitting_preserves_source_including_unsupported_markdown() {
+        for source in [
+            "",
+            "# 제목\r\n\r\n한글 **문단**\r\n",
+            "```rust\nlet a = 1;\n\nlet b = 2;\n```\n\n끝",
+            "[참조]: https://example.com\n\n[링크][참조]\n\n<!-- 주석 -->\n",
+            "| a | b |\n| --- | --- |\n| 1 | 2 |\n\n- 항목\n",
+        ] {
+            let editor = InlineEditor::new(source);
+            assert_eq!(editor.markdown(), source);
+            assert!(!editor.blocks.is_empty());
+        }
+    }
+
+    #[test]
+    fn editing_one_block_preserves_other_blocks_and_line_endings() {
+        let source = "# 제목\r\n\r\n첫 문단\r\n\r\n마지막 문단\r\n";
+        let mut editor = InlineEditor::new(source);
+        assert_eq!(editor.blocks.len(), 3);
+        let _ = editor.update(Message::Select(1));
+        editor.content = text_editor::Content::with_text("바뀐 문단\r\n\r\n");
+        assert_eq!(
+            editor.markdown(),
+            "# 제목\r\n\r\n바뀐 문단\r\n\r\n마지막 문단\r\n"
+        );
+        let _ = editor.update(Message::Finish);
+        assert_eq!(
+            editor.markdown(),
+            "# 제목\r\n\r\n바뀐 문단\r\n\r\n마지막 문단\r\n"
+        );
+    }
+
+    #[test]
+    fn selecting_after_a_split_targets_the_original_next_block() {
+        let mut editor = InlineEditor::new("첫째\n\n둘째\n");
+        let _ = editor.update(Message::Select(0));
+        editor.content = text_editor::Content::with_text("첫째\n\n추가\n\n");
+        let _ = editor.update(Message::Select(1));
+        assert_eq!(editor.content.text(), "둘째\n");
+        assert_eq!(editor.markdown(), "첫째\n\n추가\n\n둘째\n");
+    }
+
+    #[test]
+    fn selecting_without_editing_preserves_original_bytes() {
+        for source in ["끝", "# 제목\r\n\r\n본문\r\n", "a\n\nb", "\r\n"] {
+            let mut editor = InlineEditor::new(source);
+            for index in 0..editor.blocks.len() {
+                let _ = editor.update(Message::Select(index));
+                assert_eq!(editor.markdown(), source);
+                let _ = editor.update(Message::Finish);
+                assert_eq!(editor.markdown(), source);
+            }
+        }
+    }
+
+    #[test]
+    fn selecting_after_a_merge_preserves_and_targets_merged_block() {
+        let mut editor = InlineEditor::new("첫째\n\n둘째\n");
+        let _ = editor.update(Message::Select(0));
+        editor.content = text_editor::Content::with_text("첫째 ");
+        let _ = editor.update(Message::Select(1));
+        assert_eq!(editor.content.text(), "첫째 둘째\n");
+        assert_eq!(editor.markdown(), "첫째 둘째\n");
+    }
+
+    #[test]
+    fn unsupported_content_is_shown_as_source() {
+        for source in [
+            "앞 <span>내용</span> 뒤",
+            "앞 ![설명](image.png) 뒤",
+            "[참조]: https://example.com\n\n일반 문단",
+        ] {
+            assert!(Block::new(source.into()).rendered.is_empty(), "{source}");
+        }
+        assert!(!Block::new("# 제목\n".into()).rendered.is_empty());
+    }
+
+    #[test]
+    fn appending_preserves_active_edits_and_rejects_unclosed_blocks() {
+        let mut editor = InlineEditor::new("one\r\n\r\ntwo\r\n");
+        let _ = editor.update(Message::Select(0));
+        editor.content = text_editor::Content::with_text("edited\r\n\r\n");
+        assert!(editor.can_append_attachment());
+        editor
+            .append_attachment("[file](attachments/file%2Etxt)")
+            .unwrap();
+        assert_eq!(
+            editor.markdown(),
+            "edited\r\n\r\ntwo\r\n\r\n[file](attachments/file%2Etxt)\r\n"
+        );
+        assert_eq!(
+            editor
+                .blocks
+                .last()
+                .unwrap()
+                .attachment
+                .as_ref()
+                .unwrap()
+                .label,
+            "file"
+        );
+
+        let mut unclosed = InlineEditor::new("```rust\ncode\n");
+        assert!(!unclosed.can_append_attachment());
+        assert!(
+            unclosed
+                .append_attachment("[file](attachments/file)")
+                .is_err()
+        );
+        assert_eq!(unclosed.markdown(), "```rust\ncode\n");
+    }
+
+    #[test]
+    fn previews_load_after_reopening_and_report_missing_or_invalid_images() {
+        let dir = tempfile::tempdir().unwrap();
+        let document = dir.path().join("note.md");
+        let source = dir.path().join("source.png");
+        ::image::RgbaImage::from_pixel(2, 1, ::image::Rgba([1, 2, 3, 255]))
+            .save(&source)
+            .unwrap();
+        let markdown = files::copy_attachment(&document, &source).unwrap();
+        let mut editor = InlineEditor::new(&markdown);
+        editor.set_document_path(document.clone());
+        assert!(matches!(
+            editor.blocks[0].attachment.as_ref().unwrap().preview,
+            Some(Ok(_))
+        ));
+        let path = dir.path().join("attachments").join("source.png");
+        fs::write(&path, "invalid image").unwrap();
+        editor.set_document_path(document.clone());
+        assert!(matches!(
+            editor.blocks[0].attachment.as_ref().unwrap().preview,
+            Some(Err(_))
+        ));
+        fs::remove_file(path).unwrap();
+        editor.set_document_path(document);
+        assert!(matches!(
+            editor.blocks[0].attachment.as_ref().unwrap().preview,
+            Some(Err(_))
+        ));
+        assert_eq!(editor.markdown(), markdown);
+        assert!(parse_attachment("before ![x](attachments/source.png) after").is_none());
+    }
+
+    #[test]
+    fn generated_attachment_with_markdown_metacharacters_round_trips() {
+        let dir = tempfile::tempdir().unwrap();
+        let document = dir.path().join("note.md");
+        let source = dir.path().join("한글 # [a] _x_.txt");
+        fs::write(&source, "content").unwrap();
+        let markdown = files::copy_attachment(&document, &source).unwrap();
+        let attachment = parse_attachment(&markdown).unwrap();
+        assert_eq!(attachment.label, "한글 # [a] _x_.txt");
+        assert_eq!(
+            fs::read(files::attachment_path(&document, &attachment.destination).unwrap()).unwrap(),
+            b"content"
+        );
+        let mut editor = InlineEditor::new("");
+        editor.set_document_path(document);
+        editor.append_attachment(&markdown).unwrap();
+        assert_eq!(
+            editor.blocks[0].attachment.as_ref().unwrap().label,
+            "한글 # [a] _x_.txt"
+        );
+    }
+}

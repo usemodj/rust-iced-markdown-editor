@@ -1,0 +1,1546 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod files;
+mod inline_editor;
+
+use std::{
+    collections::HashSet,
+    fs,
+    path::{Path, PathBuf},
+};
+
+use iced::{
+    Alignment, Color, Element, Font, Length, Subscription, Task, Theme, color, keyboard,
+    widget::{button, column, container, row, scrollable, space, text, text_input, tooltip},
+};
+use iced_aw::{menu, menu_bar};
+use iced_fonts::codicon;
+
+#[derive(Debug, Clone)]
+struct TreeEntry {
+    path: PathBuf,
+    directory: bool,
+    depth: usize,
+}
+
+#[derive(Debug, Clone)]
+enum Pending {
+    PickFolder,
+    CloseTab(PathBuf),
+    Delete { path: PathBuf, directory: bool },
+    Exit,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum InputKind {
+    NewFile,
+    NewFolder,
+    Rename,
+}
+
+#[derive(Debug, Clone)]
+enum Dialog {
+    Input {
+        kind: InputKind,
+        value: String,
+    },
+    Delete {
+        path: PathBuf,
+        directory: bool,
+    },
+    Unsaved {
+        pending: Pending,
+        path: PathBuf,
+        discarded: Vec<PathBuf>,
+    },
+}
+
+#[derive(Debug, Clone)]
+enum Message {
+    Menu,
+    PickFolder,
+    OpenFile(PathBuf),
+    SelectTab(PathBuf),
+    CloseTab(PathBuf),
+    ToggleSidebar,
+    SelectRoot,
+    ToggleFolder(PathBuf),
+    NewFile,
+    NewFolder,
+    Rename,
+    Delete,
+    Refresh,
+    Save,
+    Attach,
+    Format(inline_editor::Format),
+    Inline(PathBuf, inline_editor::Message),
+    InputChanged(String),
+    SubmitInput,
+    ConfirmDelete,
+    SaveAndContinue,
+    DiscardAndContinue,
+    CancelDialog,
+    Keyboard(keyboard::Event),
+    Close,
+}
+
+struct App {
+    root: Option<PathBuf>,
+    selected: Option<PathBuf>,
+    expanded: HashSet<PathBuf>,
+    tree: Vec<TreeEntry>,
+    tabs: Vec<Document>,
+    active: Option<usize>,
+    dialog: Option<Dialog>,
+    status: String,
+    sidebar_visible: bool,
+}
+
+struct Document {
+    path: PathBuf,
+    content: inline_editor::InlineEditor,
+    saved: String,
+}
+
+impl Document {
+    fn new(path: PathBuf, contents: String) -> Self {
+        let mut content = inline_editor::InlineEditor::new(&contents);
+        content.set_document_path(path.clone());
+        Self {
+            path,
+            content,
+            saved: contents,
+        }
+    }
+
+    fn dirty(&self) -> bool {
+        self.content.markdown() != self.saved
+    }
+}
+
+impl Default for App {
+    fn default() -> Self {
+        Self {
+            root: None,
+            selected: None,
+            expanded: HashSet::new(),
+            tree: Vec::new(),
+            tabs: Vec::new(),
+            active: None,
+            dialog: None,
+            status: "폴더를 열어 마크다운 문서를 편집하세요.".into(),
+            sidebar_visible: true,
+        }
+    }
+}
+
+impl App {
+    fn active_document(&self) -> Option<&Document> {
+        self.active.and_then(|index| self.tabs.get(index))
+    }
+
+    fn scan_tree(root: &Path, expanded: &HashSet<PathBuf>) -> std::io::Result<Vec<TreeEntry>> {
+        fn visit(
+            directory: &Path,
+            depth: usize,
+            expanded: &HashSet<PathBuf>,
+            result: &mut Vec<TreeEntry>,
+        ) -> std::io::Result<()> {
+            for entry in files::entries(directory)? {
+                let path = entry.path;
+                let directory = entry.directory;
+                result.push(TreeEntry {
+                    path: path.clone(),
+                    directory,
+                    depth,
+                });
+                if directory && expanded.contains(&path) {
+                    visit(&path, depth + 1, expanded, result)?;
+                }
+            }
+            Ok(())
+        }
+        let mut result = Vec::new();
+        visit(root, 0, expanded, &mut result)?;
+        Ok(result)
+    }
+
+    fn refresh(&mut self) -> Result<(), String> {
+        let Some(root) = &self.root else {
+            return Err("먼저 폴더를 열어 주세요.".into());
+        };
+        self.tree = Self::scan_tree(root, &self.expanded)
+            .map_err(|error| format!("파일 트리를 읽지 못했습니다: {error}"))?;
+        Ok(())
+    }
+
+    fn refresh_after(&mut self, success: String) {
+        self.status = match self.refresh() {
+            Ok(()) => success,
+            Err(error) => format!("{success} {error}"),
+        };
+    }
+
+    fn parent_for_new(&self) -> Result<PathBuf, String> {
+        let root = self.root.as_ref().ok_or("먼저 폴더를 열어 주세요.")?;
+        let Some(selected) = &self.selected else {
+            return Ok(root.clone());
+        };
+        if selected == root || self.tree.iter().any(|e| e.path == *selected && e.directory) {
+            Ok(selected.clone())
+        } else {
+            selected
+                .parent()
+                .map(Path::to_path_buf)
+                .ok_or_else(|| "상위 폴더를 찾을 수 없습니다.".into())
+        }
+    }
+
+    fn save(&mut self) -> bool {
+        let Some(path) = self.active_document().map(|doc| doc.path.clone()) else {
+            self.status = "저장할 문서가 없습니다.".into();
+            return false;
+        };
+        self.save_document(&path)
+    }
+
+    fn save_document(&mut self, path: &Path) -> bool {
+        let Some(document) = self.tabs.iter_mut().find(|doc| doc.path == path) else {
+            self.status = format!("열린 문서를 찾을 수 없습니다: {}", path.display());
+            return false;
+        };
+        let contents = document.content.markdown();
+        match files::save(path, &document.saved, &contents) {
+            Ok(()) => {
+                document.saved = contents;
+                self.status = format!("저장했습니다: {}", path.display());
+                true
+            }
+            Err(error) => {
+                self.status = format!("저장 실패: {error}");
+                false
+            }
+        }
+    }
+
+    fn request(&mut self, pending: Pending) -> Task<Message> {
+        self.continue_request(pending, Vec::new())
+    }
+
+    fn continue_request(&mut self, pending: Pending, discarded: Vec<PathBuf>) -> Task<Message> {
+        let affected = self.tabs.iter().find(|doc| {
+            let affects = match &pending {
+                Pending::PickFolder | Pending::Exit => true,
+                Pending::CloseTab(path) => doc.path == *path,
+                Pending::Delete { path, .. } => doc.path.starts_with(path),
+            };
+            affects && doc.dirty() && !discarded.contains(&doc.path)
+        });
+        if let Some(doc) = affected {
+            self.dialog = Some(Dialog::Unsaved {
+                pending,
+                path: doc.path.clone(),
+                discarded,
+            });
+            return Task::none();
+        }
+        self.dialog = None;
+        self.perform(pending)
+    }
+
+    fn select_tab(&mut self, path: &Path) {
+        if let Some(index) = self.tabs.iter().position(|doc| doc.path == path) {
+            self.active = Some(index);
+            self.selected = Some(path.to_path_buf());
+        } else {
+            self.status = format!("열린 문서를 찾을 수 없습니다: {}", path.display());
+        }
+    }
+
+    fn open_file(&mut self, path: PathBuf) {
+        if self.tabs.iter().any(|doc| doc.path == path) {
+            self.select_tab(&path);
+            return;
+        }
+        match fs::read_to_string(&path) {
+            Ok(contents) => {
+                self.tabs.push(Document::new(path.clone(), contents));
+                self.active = Some(self.tabs.len() - 1);
+                self.selected = Some(path.clone());
+                self.status = format!("문서를 열었습니다: {}", path.display());
+            }
+            Err(error) => self.status = format!("문서 열기 실패: {error}"),
+        }
+    }
+
+    fn remove_tab(&mut self, index: usize) {
+        let removed = self.tabs.remove(index);
+        self.active = match self.active {
+            Some(active) if active == index => {
+                if self.tabs.is_empty() {
+                    None
+                } else {
+                    Some(index.min(self.tabs.len() - 1))
+                }
+            }
+            Some(active) if active > index => Some(active - 1),
+            active => active,
+        };
+        if self.selected.as_ref() == Some(&removed.path) {
+            self.selected = self.active_document().map(|doc| doc.path.clone());
+        }
+    }
+
+    fn perform(&mut self, pending: Pending) -> Task<Message> {
+        match pending {
+            Pending::PickFolder => {
+                if let Some(path) = rfd::FileDialog::new()
+                    .set_title("작업 폴더 열기")
+                    .pick_folder()
+                {
+                    match fs::canonicalize(&path).and_then(|root| {
+                        Self::scan_tree(&root, &HashSet::new()).map(|tree| (root, tree))
+                    }) {
+                        Ok((root, tree)) => {
+                            self.selected = Some(root.clone());
+                            self.root = Some(root.clone());
+                            self.expanded.clear();
+                            self.tree = tree;
+                            self.tabs.clear();
+                            self.active = None;
+                            self.status = format!("폴더를 열었습니다: {}", root.display());
+                        }
+                        Err(error) => self.status = format!("폴더 열기 실패: {error}"),
+                    }
+                }
+            }
+            Pending::CloseTab(path) => {
+                if let Some(index) = self.tabs.iter().position(|doc| doc.path == path) {
+                    self.remove_tab(index);
+                }
+            }
+            Pending::Delete { path, directory } => match files::remove(&path, directory) {
+                Ok(()) => {
+                    for index in (0..self.tabs.len()).rev() {
+                        if self.tabs[index].path.starts_with(&path) {
+                            self.remove_tab(index);
+                        }
+                    }
+                    self.expanded.retain(|entry| !entry.starts_with(&path));
+                    self.selected = path.parent().map(Path::to_path_buf);
+                    self.refresh_after(format!("삭제했습니다: {}", path.display()));
+                }
+                Err(error) => {
+                    self.status = format!("삭제 실패 (폴더는 비어 있어야 합니다): {error}");
+                }
+            },
+            Pending::Exit => return iced::exit(),
+        }
+        Task::none()
+    }
+
+    fn submit_input(&mut self, kind: InputKind, value: &str) -> Result<(), String> {
+        match kind {
+            InputKind::NewFile | InputKind::NewFolder => {
+                let parent = self.parent_for_new()?;
+                let name = match kind {
+                    InputKind::NewFile => files::file_name(value)?,
+                    InputKind::NewFolder => {
+                        files::validate_name(value)?;
+                        value.to_owned()
+                    }
+                    InputKind::Rename => unreachable!(),
+                };
+                let path = parent.join(name);
+                match kind {
+                    InputKind::NewFile => files::create_file(&path),
+                    InputKind::NewFolder => fs::create_dir(&path),
+                    InputKind::Rename => unreachable!(),
+                }
+                .map_err(|error| format!("생성 실패: {error}"))?;
+                if self.root.as_ref() != Some(&parent) {
+                    self.expanded.insert(parent);
+                }
+                if matches!(kind, InputKind::NewFile) {
+                    self.tabs.push(Document::new(path.clone(), String::new()));
+                    self.active = Some(self.tabs.len() - 1);
+                }
+                self.selected = Some(path.clone());
+                self.refresh_after(format!("생성했습니다: {}", path.display()));
+            }
+            InputKind::Rename => {
+                let source = self.selected.clone().ok_or("항목을 선택해 주세요.")?;
+                if self.root.as_ref() == Some(&source) {
+                    return Err("작업 폴더 자체의 이름은 변경할 수 없습니다.".into());
+                }
+                let entry = self
+                    .tree
+                    .iter()
+                    .find(|entry| entry.path == source)
+                    .ok_or("선택한 항목이 트리에 없습니다. 새로고침해 주세요.")?;
+                let name = if entry.directory {
+                    files::validate_name(value)?;
+                    value.to_owned()
+                } else {
+                    files::file_name(value)?
+                };
+                let destination = source.parent().ok_or("상위 폴더가 없습니다.")?.join(name);
+                files::rename(&source, &destination)
+                    .map_err(|error| format!("이름 변경 실패: {error}"))?;
+                for doc in &mut self.tabs {
+                    if let Ok(suffix) = doc.path.strip_prefix(&source) {
+                        doc.path = destination.join(suffix);
+                        doc.content.set_document_path(doc.path.clone());
+                    }
+                }
+                self.expanded = self
+                    .expanded
+                    .iter()
+                    .map(|path| match path.strip_prefix(&source) {
+                        Ok(suffix) => destination.join(suffix),
+                        Err(_) => path.clone(),
+                    })
+                    .collect();
+                self.selected = Some(destination.clone());
+                self.refresh_after(format!("이름을 변경했습니다: {}", destination.display()));
+            }
+        }
+        Ok(())
+    }
+
+    fn update(&mut self, message: Message) -> Task<Message> {
+        if self.dialog.is_some()
+            && !matches!(
+                message,
+                Message::InputChanged(_)
+                    | Message::SubmitInput
+                    | Message::ConfirmDelete
+                    | Message::SaveAndContinue
+                    | Message::DiscardAndContinue
+                    | Message::CancelDialog
+                    | Message::Close
+            )
+        {
+            return Task::none();
+        }
+        match message {
+            Message::Menu => {}
+            Message::PickFolder => return self.request(Pending::PickFolder),
+            Message::OpenFile(path) => self.open_file(path),
+            Message::SelectTab(path) => self.select_tab(&path),
+            Message::CloseTab(path) => return self.request(Pending::CloseTab(path)),
+            Message::ToggleSidebar => self.sidebar_visible = !self.sidebar_visible,
+            Message::SelectRoot => self.selected = self.root.clone(),
+            Message::NewFile => {
+                if let Err(error) = self.parent_for_new() {
+                    self.status = error;
+                } else {
+                    self.dialog = Some(Dialog::Input {
+                        kind: InputKind::NewFile,
+                        value: String::new(),
+                    });
+                }
+            }
+            Message::Close => return self.request(Pending::Exit),
+            Message::ToggleFolder(path) => {
+                self.selected = Some(path.clone());
+                if !self.expanded.remove(&path) {
+                    self.expanded.insert(path);
+                }
+                if let Err(error) = self.refresh() {
+                    self.status = error;
+                }
+            }
+            Message::NewFolder => {
+                if let Err(error) = self.parent_for_new() {
+                    self.status = error;
+                } else {
+                    self.dialog = Some(Dialog::Input {
+                        kind: InputKind::NewFolder,
+                        value: String::new(),
+                    });
+                }
+            }
+            Message::Rename | Message::Delete => {
+                let selected = self.selected.clone();
+                let entry = selected
+                    .as_ref()
+                    .and_then(|path| self.tree.iter().find(|entry| &entry.path == path));
+                if let Some(entry) = entry {
+                    if matches!(message, Message::Rename) {
+                        self.dialog = Some(Dialog::Input {
+                            kind: InputKind::Rename,
+                            value: entry
+                                .path
+                                .file_name()
+                                .unwrap_or_default()
+                                .to_string_lossy()
+                                .into_owned(),
+                        });
+                    } else {
+                        self.dialog = Some(Dialog::Delete {
+                            path: entry.path.clone(),
+                            directory: entry.directory,
+                        });
+                    }
+                } else {
+                    self.status = "트리에서 파일이나 폴더를 선택해 주세요. 작업 폴더 자체는 변경할 수 없습니다.".into();
+                }
+            }
+            Message::Refresh => {
+                self.status = match self.refresh() {
+                    Ok(()) => "파일 트리를 새로고침했습니다.".into(),
+                    Err(error) => error,
+                }
+            }
+            Message::Save => {
+                self.save();
+            }
+            Message::Attach => {
+                if let Some(index) = self.active {
+                    if !self.tabs[index].content.can_append_attachment() {
+                        self.status = "문서 끝의 마크다운 블록이 닫히지 않아 첨부할 수 없습니다. 편집을 완료한 뒤 다시 시도해 주세요.".into();
+                        return Task::none();
+                    }
+                    if let Some(source) = rfd::FileDialog::new()
+                        .set_title("문서에 첨부할 파일 선택")
+                        .pick_file()
+                    {
+                        match files::copy_attachment(&self.tabs[index].path, &source) {
+                            Ok(markdown) => {
+                                match self.tabs[index].content.append_attachment(&markdown) {
+                                    Ok(()) => self.refresh_after("첨부했습니다. 문서를 저장해 주세요. 첨부 파일은 변경을 버려도 남습니다.".into()),
+                                    Err(error) => self.refresh_after(format!("{error} 복사한 첨부 파일은 attachments 폴더에 남아 있습니다.")),
+                                }
+                            }
+                            Err(error) => self.status = format!("첨부 실패: {error}"),
+                        }
+                    }
+                } else {
+                    self.status = "첨부할 문서를 먼저 열어 주세요.".into();
+                }
+            }
+            Message::Format(format) => {
+                if let Some(index) = self.active {
+                    let path = self.tabs[index].path.clone();
+                    match self.tabs[index].content.format(format) {
+                        Ok(task) => {
+                            return task.map(move |message| Message::Inline(path.clone(), message));
+                        }
+                        Err(error) => self.status = error.into(),
+                    }
+                } else {
+                    self.status = "먼저 문서를 열고 편집할 블록을 선택해 주세요.".into();
+                }
+            }
+            Message::Inline(path, action) => {
+                if let Some(index) = self.active
+                    && self.tabs[index].path == path
+                {
+                    if let inline_editor::Message::OpenAttachment(destination) = &action {
+                        self.status = match files::attachment_for_viewing(&path, destination)
+                            .and_then(|attachment| {
+                                open::that_detached(&attachment).map(|()| attachment)
+                            }) {
+                            Ok(attachment) => {
+                                format!("기본 앱에 열기를 요청했습니다: {}", attachment.display())
+                            }
+                            Err(error) => format!("첨부 파일 열기 실패: {error}"),
+                        };
+                        return Task::none();
+                    }
+                    if let inline_editor::Message::SaveAttachment(destination) = action {
+                        match files::attachment_path(&path, &destination) {
+                            Ok(source) => {
+                                let name = source.file_name().unwrap_or_default().to_string_lossy();
+                                if let Some(target) = rfd::FileDialog::new()
+                                    .set_title("첨부 파일을 다른 이름으로 저장")
+                                    .set_file_name(name.as_ref())
+                                    .save_file()
+                                {
+                                    self.status = match files::save_attachment(
+                                        &path,
+                                        &destination,
+                                        &target,
+                                    ) {
+                                        Ok(()) => format!(
+                                            "첨부 파일을 저장했습니다: {}",
+                                            target.display()
+                                        ),
+                                        Err(error) => format!(
+                                            "첨부 파일 저장 실패 (기존 파일은 덮어쓰지 않습니다): {error}"
+                                        ),
+                                    };
+                                }
+                            }
+                            Err(error) => self.status = format!("첨부 파일 저장 실패: {error}"),
+                        }
+                        return Task::none();
+                    }
+                    return self.tabs[index]
+                        .content
+                        .update(action)
+                        .map(move |message| Message::Inline(path.clone(), message));
+                }
+            }
+            Message::InputChanged(value) => {
+                if let Some(Dialog::Input { value: current, .. }) = &mut self.dialog {
+                    *current = value;
+                }
+            }
+            Message::SubmitInput => {
+                if let Some(Dialog::Input { kind, value }) = self.dialog.clone() {
+                    match self.submit_input(kind, &value) {
+                        Ok(()) => self.dialog = None,
+                        Err(error) => self.status = error,
+                    }
+                }
+            }
+            Message::ConfirmDelete => {
+                if let Some(Dialog::Delete { path, directory }) = self.dialog.take() {
+                    return self.request(Pending::Delete { path, directory });
+                }
+            }
+            Message::SaveAndContinue => {
+                if let Some(Dialog::Unsaved {
+                    pending,
+                    path,
+                    discarded,
+                }) = self.dialog.clone()
+                    && self.save_document(&path)
+                {
+                    self.dialog = None;
+                    return self.continue_request(pending, discarded);
+                }
+            }
+            Message::DiscardAndContinue => {
+                if let Some(Dialog::Unsaved {
+                    pending,
+                    path,
+                    mut discarded,
+                }) = self.dialog.take()
+                {
+                    discarded.push(path);
+                    return self.continue_request(pending, discarded);
+                }
+            }
+            Message::CancelDialog => self.dialog = None,
+            Message::Keyboard(keyboard::Event::KeyPressed { key, modifiers, .. }) => {
+                if modifiers.command() {
+                    match key.as_ref() {
+                        keyboard::Key::Character("s" | "S") => {
+                            self.save();
+                        }
+                        keyboard::Key::Character("n" | "N") => {
+                            return self.update(Message::NewFile);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            Message::Keyboard(_) => {}
+        }
+        Task::none()
+    }
+
+    fn subscription(&self) -> Subscription<Message> {
+        Subscription::batch([
+            keyboard::listen().map(Message::Keyboard),
+            iced::window::close_requests().map(|_| Message::Close),
+        ])
+    }
+
+    fn view(&self) -> Element<'_, Message> {
+        let file_menu = menu!(
+            (menu_button("폴더 열기", Message::PickFolder)),
+            (menu_button("새 마크다운 파일  Ctrl+N", Message::NewFile)),
+            (menu_button("이미지 또는 파일 첨부", Message::Attach)),
+            (menu_button("저장  Ctrl+S", Message::Save)),
+            (menu_button("종료", Message::Close))
+        )
+        .width(240.0);
+        let tree_menu = menu!(
+            (menu_button("새 폴더", Message::NewFolder)),
+            (menu_button("이름 변경", Message::Rename)),
+            (menu_button("삭제", Message::Delete)),
+            (menu_button("새로고침", Message::Refresh))
+        )
+        .width(200.0);
+        let bar = menu_bar!(
+            (chrome_button("파일", Message::Menu, false), file_menu),
+            (chrome_button("트리", Message::Menu, false), tree_menu)
+        );
+
+        let title_bar = container(
+            row![
+                text("M").size(20).color(color!(0x4fc1ff)),
+                bar,
+                space::horizontal(),
+                text("Markdown Studio").size(13).color(color!(0xcccccc)),
+                space::horizontal()
+            ]
+            .align_y(Alignment::Center)
+            .spacing(12),
+        )
+        .padding([3, 12])
+        .width(Length::Fill)
+        .style(|_| container::background(color!(0x323233)));
+
+        let activity_bar = container(
+            column![icon_button(
+                codicon::files(),
+                "탐색기 표시/숨기기",
+                Message::ToggleSidebar,
+                self.sidebar_visible,
+            )]
+            .width(54)
+            .padding([10, 8])
+            .height(Length::Fill),
+        )
+        .height(Length::Fill)
+        .style(|_| container::background(color!(0x333333)));
+
+        let mut items = column![].width(Length::Fill);
+        if let Some(root) = &self.root {
+            let label = root
+                .file_name()
+                .unwrap_or(root.as_os_str())
+                .to_string_lossy();
+            let selected = self.selected.as_ref() == Some(root);
+            items = items.push(
+                button(
+                    row![
+                        codicon::chevron_down().size(14),
+                        codicon::folder_opened().size(16).color(color!(0xdcb67a)),
+                        text(label).size(13),
+                    ]
+                    .spacing(4)
+                    .align_y(Alignment::Center),
+                )
+                .on_press(Message::SelectRoot)
+                .width(Length::Fill)
+                .padding([6, 10])
+                .style(move |_, status| chrome_button_style(status, selected)),
+            );
+            for entry in &self.tree {
+                let name = entry.path.file_name().unwrap_or_default().to_string_lossy();
+                let expanded = self.expanded.contains(&entry.path);
+                let chevron: Element<'_, Message> = if entry.directory {
+                    if expanded {
+                        codicon::chevron_down().size(14).into()
+                    } else {
+                        codicon::chevron_right().size(14).into()
+                    }
+                } else {
+                    space::horizontal().width(14).into()
+                };
+                let icon = if entry.directory {
+                    if expanded {
+                        codicon::folder_opened().color(color!(0xdcb67a))
+                    } else {
+                        codicon::folder().color(color!(0xdcb67a))
+                    }
+                } else {
+                    codicon::markdown().color(color!(0x4fc1ff))
+                };
+                let message = if entry.directory {
+                    Message::ToggleFolder(entry.path.clone())
+                } else {
+                    Message::OpenFile(entry.path.clone())
+                };
+                let selected = self.selected.as_ref() == Some(&entry.path);
+                items = items.push(
+                    button(
+                        row![
+                            space::horizontal().width(14.0 * (entry.depth + 1) as f32),
+                            chevron,
+                            icon.size(16),
+                            text(name).size(13),
+                        ]
+                        .spacing(4)
+                        .align_y(Alignment::Center),
+                    )
+                    .on_press(message)
+                    .width(Length::Fill)
+                    .padding([4, 10])
+                    .style(move |_, status| chrome_button_style(status, selected)),
+                );
+            }
+        } else {
+            items = items.push(
+                column![
+                    text("열린 폴더가 없습니다.").size(13),
+                    chrome_button("폴더 열기", Message::PickFolder, true)
+                ]
+                .spacing(10)
+                .padding(12),
+            );
+        }
+        let sidebar = container(column![
+            row![
+                icon_button(codicon::new_file(), "새 파일", Message::NewFile, false),
+                icon_button(codicon::new_folder(), "새 폴더", Message::NewFolder, false),
+                icon_button(codicon::refresh(), "새로고침", Message::Refresh, false),
+                icon_button(codicon::edit(), "이름 변경", Message::Rename, false),
+                icon_button(codicon::trash(), "삭제", Message::Delete, false),
+                icon_button(
+                    codicon::folder_opened(),
+                    "폴더 열기",
+                    Message::PickFolder,
+                    false
+                ),
+            ]
+            .spacing(2)
+            .padding([8, 6]),
+            scrollable(items).height(Length::Fill),
+        ])
+        .width(260)
+        .height(Length::Fill)
+        .style(|_| container::background(color!(0x252526)));
+
+        let mut tabs = row![].align_y(Alignment::Center);
+        for (index, doc) in self.tabs.iter().enumerate() {
+            let name = doc
+                .path
+                .file_name()
+                .unwrap_or(doc.path.as_os_str())
+                .to_string_lossy();
+            let selected = self.active == Some(index);
+            let path = doc.path.clone();
+            let label = button(
+                row![
+                    codicon::markdown().size(16).color(color!(0x4fc1ff)),
+                    container(text(name).size(13).wrapping(text::Wrapping::None))
+                        .width(Length::Fill)
+                        .height(20)
+                        .clip(true),
+                    container(text(if doc.dirty() { "●" } else { "" }).size(12)).width(14),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center),
+            )
+            .padding([4, 10])
+            .width(Length::Fill)
+            .on_press(Message::SelectTab(path.clone()))
+            .style(move |_, status| chrome_button_style(status, selected));
+            let tab = column![
+                container(space::vertical().height(2))
+                    .width(Length::Fill)
+                    .style(move |_| {
+                        container::background(if selected {
+                            color!(0x007acc)
+                        } else {
+                            Color::TRANSPARENT
+                        })
+                    }),
+                container(
+                    row![
+                        tooltip(
+                            label,
+                            text(doc.path.display().to_string()).size(12),
+                            tooltip::Position::Bottom,
+                        )
+                        .gap(4)
+                        .style(container::rounded_box),
+                        tooltip(
+                            button(codicon::close().size(16))
+                                .on_press(Message::CloseTab(path))
+                                .padding([4, 9])
+                                .style(|_, status| chrome_button_style(status, false)),
+                            text("탭 닫기").size(12),
+                            tooltip::Position::Bottom,
+                        )
+                        .gap(4)
+                        .style(container::rounded_box),
+                    ]
+                    .align_y(Alignment::Center)
+                    .width(Length::Fill)
+                )
+                .width(Length::Fill)
+                .style(move |_| container::background(if selected {
+                    color!(0x1e1e1e)
+                } else {
+                    color!(0x2d2d2d)
+                }))
+            ]
+            .width(200);
+            tabs = tabs.push(tab);
+        }
+        if self.tabs.is_empty() {
+            tabs = tabs.push(
+                container(text("시작").size(13))
+                    .padding([6, 14])
+                    .style(|_| container::background(color!(0x1e1e1e))),
+            );
+        }
+        let tab_bar = container(
+            row![
+                scrollable(tabs)
+                    .direction(scrollable::Direction::Horizontal(
+                        scrollable::Scrollbar::default(),
+                    ))
+                    .width(Length::Fill),
+                chrome_button("첨부", Message::Attach, false),
+                chrome_button("저장", Message::Save, false),
+            ]
+            .align_y(Alignment::Center),
+        )
+        .width(Length::Fill)
+        .style(|_| container::background(color!(0x252526)));
+
+        let breadcrumb = self
+            .active_document()
+            .map(|doc| {
+                self.root
+                    .as_ref()
+                    .and_then(|root| doc.path.strip_prefix(root).ok())
+                    .unwrap_or(&doc.path)
+                    .display()
+                    .to_string()
+            })
+            .unwrap_or_else(|| "시작".into());
+        let editor: Element<'_, Message> = if let Some(doc) = self.active_document() {
+            doc.content
+                .view()
+                .map(move |message| Message::Inline(doc.path.clone(), message))
+        } else {
+            container(
+                column![
+                    text("Markdown Studio").size(28).color(color!(0xcccccc)),
+                    text("마크다운 문서를 열어 편집을 시작하세요.")
+                        .size(15)
+                        .color(color!(0x999999)),
+                    chrome_button("폴더 열기", Message::PickFolder, true),
+                    text("새 문서  Ctrl+N    ·    저장  Ctrl+S")
+                        .size(13)
+                        .color(color!(0x999999)),
+                ]
+                .spacing(16)
+                .align_x(Alignment::Center),
+            )
+            .center_x(Length::Fill)
+            .center_y(Length::Fill)
+            .into()
+        };
+        let editing = self
+            .active_document()
+            .is_some_and(|doc| doc.content.is_editing());
+        let formatting = row![
+            format_button("H1", "제목 1", inline_editor::Format::Heading1, editing),
+            format_button("H2", "제목 2", inline_editor::Format::Heading2, editing),
+            format_button("B", "굵게", inline_editor::Format::Bold, editing),
+            format_button("I", "기울임", inline_editor::Format::Italic, editing),
+            format_button("S", "취소선", inline_editor::Format::Strikethrough, editing),
+            format_button(
+                "•",
+                "글머리 목록",
+                inline_editor::Format::BulletList,
+                editing
+            ),
+            format_button(
+                "1.",
+                "번호 목록",
+                inline_editor::Format::NumberedList,
+                editing
+            ),
+            format_button("❯", "인용", inline_editor::Format::Quote, editing),
+            format_button(
+                "</>",
+                "인라인 코드",
+                inline_editor::Format::InlineCode,
+                editing
+            ),
+            format_button(
+                "{ }",
+                "코드 블록",
+                inline_editor::Format::CodeBlock,
+                editing
+            ),
+            format_button("URL", "링크", inline_editor::Format::Link, editing),
+            text(if editing {
+                ""
+            } else {
+                "블록을 선택하면 서식을 적용할 수 있습니다."
+            })
+            .size(12)
+            .color(color!(0x999999)),
+        ]
+        .spacing(2)
+        .align_y(Alignment::Center);
+        let mut main = column![
+            tab_bar,
+            container(
+                scrollable(formatting)
+                    .direction(scrollable::Direction::Horizontal(
+                        scrollable::Scrollbar::default()
+                    ))
+                    .width(Length::Fill)
+            )
+            .padding([3, 10])
+            .width(Length::Fill)
+            .style(|_| container::background(color!(0x252526))),
+            container(text(breadcrumb).size(12).color(color!(0xaaaaaa)))
+                .padding([7, 16])
+                .width(Length::Fill),
+        ];
+        if let Some(dialog) = &self.dialog {
+            main = main.push(self.dialog_view(dialog));
+        }
+        main = main.push(editor);
+
+        let mut workspace = row![activity_bar].height(Length::Fill);
+        if self.sidebar_visible {
+            workspace = workspace.push(sidebar);
+        }
+        workspace = workspace.push(
+            container(main)
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .style(|_| container::background(color!(0x1e1e1e))),
+        );
+
+        let status_bar = container(
+            row![
+                text(&self.status).size(12).width(Length::Fill),
+                text(if self.active.is_some() {
+                    "Markdown   UTF-8"
+                } else {
+                    "UTF-8"
+                })
+                .size(12),
+            ]
+            .spacing(12)
+            .align_y(Alignment::Center),
+        )
+        .padding([5, 12])
+        .width(Length::Fill)
+        .style(|_| container::Style {
+            background: Some(color!(0x007acc).into()),
+            text_color: Some(Color::WHITE),
+            ..container::Style::default()
+        });
+
+        column![title_bar, workspace, status_bar,]
+            .height(Length::Fill)
+            .into()
+    }
+
+    fn dialog_view<'a>(&'a self, dialog: &'a Dialog) -> Element<'a, Message> {
+        let content: Element<'a, Message> = match dialog {
+            Dialog::Input { kind, value } => {
+                let title = match kind {
+                    InputKind::NewFile => "새 마크다운 파일 이름",
+                    InputKind::NewFolder => "새 폴더 이름",
+                    InputKind::Rename => "새 이름",
+                };
+                column![
+                    text(title).size(17),
+                    text_input("이름을 입력하세요", value)
+                        .on_input(Message::InputChanged)
+                        .on_submit(Message::SubmitInput),
+                    row![
+                        button("확인").on_press(Message::SubmitInput),
+                        button("취소").on_press(Message::CancelDialog)
+                    ]
+                    .spacing(8),
+                ]
+                .spacing(8)
+                .into()
+            }
+            Dialog::Delete { path, directory } => column![
+                text(format!("정말 삭제할까요? {}", path.display())).size(16),
+                text(if *directory {
+                    "빈 폴더만 삭제할 수 있습니다."
+                } else {
+                    "삭제한 파일은 복구할 수 없습니다."
+                })
+                .size(14),
+                row![
+                    button("삭제").on_press(Message::ConfirmDelete),
+                    button("취소").on_press(Message::CancelDialog)
+                ]
+                .spacing(8),
+            ]
+            .spacing(8)
+            .into(),
+            Dialog::Unsaved { path, .. } => column![
+                text(format!("저장하지 않은 변경이 있습니다: {}", path.display())).size(17),
+                row![
+                    button("저장 후 계속").on_press(Message::SaveAndContinue),
+                    button("변경 버리고 계속").on_press(Message::DiscardAndContinue),
+                    button("취소").on_press(Message::CancelDialog)
+                ]
+                .spacing(8),
+            ]
+            .spacing(8)
+            .into(),
+        };
+        container(content)
+            .padding(12)
+            .width(Length::Fill)
+            .style(container::rounded_box)
+            .into()
+    }
+}
+
+fn chrome_button<'a>(
+    label: impl Into<String>,
+    message: Message,
+    selected: bool,
+) -> iced::widget::Button<'a, Message> {
+    button(text(label.into()).size(13))
+        .on_press(message)
+        .padding([6, 8])
+        .style(move |_, status| chrome_button_style(status, selected))
+}
+
+fn format_button(
+    label: &'static str,
+    description: &'static str,
+    format: inline_editor::Format,
+    enabled: bool,
+) -> Element<'static, Message> {
+    tooltip(
+        button(text(label).size(13))
+            .on_press_maybe(enabled.then_some(Message::Format(format)))
+            .padding([5, 9])
+            .style(|_, status| {
+                let mut style = chrome_button_style(status, false);
+                if matches!(status, button::Status::Disabled) {
+                    style.text_color = color!(0x666666);
+                }
+                style
+            }),
+        text(description).size(12),
+        tooltip::Position::Bottom,
+    )
+    .gap(4)
+    .style(container::rounded_box)
+    .into()
+}
+
+fn icon_button(
+    icon: iced::widget::Text<'static>,
+    label: &'static str,
+    message: Message,
+    selected: bool,
+) -> Element<'static, Message> {
+    tooltip(
+        button(icon.size(16))
+            .on_press(message)
+            .padding(9)
+            .style(move |_, status| chrome_button_style(status, selected)),
+        text(label).size(12),
+        tooltip::Position::Bottom,
+    )
+    .gap(4)
+    .style(container::rounded_box)
+    .into()
+}
+
+fn chrome_button_style(status: button::Status, selected: bool) -> button::Style {
+    let background = match status {
+        button::Status::Hovered | button::Status::Pressed => Some(color!(0x454545)),
+        _ if selected => Some(color!(0x37373d)),
+        _ => None,
+    };
+    button::Style {
+        background: background.map(Into::into),
+        text_color: color!(0xcccccc),
+        ..button::Style::default()
+    }
+}
+
+fn menu_button<'a>(label: &'a str, message: Message) -> iced::widget::Button<'a, Message> {
+    button(text(label).size(14))
+        .width(Length::Fill)
+        .on_press(message)
+}
+
+fn app_icon() -> Result<iced::window::Icon, Box<dyn std::error::Error>> {
+    let image = image::load_from_memory_with_format(
+        include_bytes!("../assets/cozysoft.ico"),
+        image::ImageFormat::Ico,
+    )?
+    .into_rgba8();
+    let (width, height) = image.dimensions();
+    Ok(iced::window::icon::from_rgba(
+        image.into_raw(),
+        width,
+        height,
+    )?)
+}
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    iced::application(App::default, App::update, App::view)
+        .title("Markdown Studio")
+        .theme(Theme::Dark)
+        .default_font(Font::with_name("Malgun Gothic"))
+        .font(iced_fonts::CODICON_FONT_BYTES)
+        .window(iced::window::Settings {
+            icon: Some(app_icon()?),
+            ..iced::window::Settings::default()
+        })
+        .window_size(iced::Size::new(1000.0, 640.0))
+        .exit_on_close_request(false)
+        .subscription(App::subscription)
+        .run()?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bundled_icon_decodes_for_the_window() {
+        let (_, size) = app_icon().unwrap().into_raw();
+        assert_eq!((size.width, size.height), (256, 256));
+    }
+
+    fn opened_app(root: &Path, path: &Path) -> App {
+        let mut app = App {
+            root: Some(root.to_path_buf()),
+            ..App::default()
+        };
+        app.refresh().unwrap();
+        app.open_file(path.to_path_buf());
+        app
+    }
+
+    fn edit_active(app: &mut App, value: &str) {
+        let path = app.active_document().unwrap().path.clone();
+        let _ = app.update(Message::Inline(
+            path.clone(),
+            inline_editor::Message::Select(0),
+        ));
+        let _ = app.update(Message::Inline(
+            path,
+            inline_editor::Message::Edit(iced::widget::text_editor::Action::Edit(
+                iced::widget::text_editor::Edit::Paste(std::sync::Arc::new(value.into())),
+            )),
+        ));
+    }
+
+    #[test]
+    fn opening_preserves_line_endings_and_is_not_dirty() {
+        for contents in ["", "one", "one\n", "one\r\ntwo\r\n"] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("note.md");
+            fs::write(&path, contents).unwrap();
+            let app = opened_app(dir.path(), &path);
+            assert_eq!(app.active_document().unwrap().content.markdown(), contents);
+            assert!(!app.active_document().unwrap().dirty());
+        }
+    }
+
+    #[test]
+    fn toggling_explorer_preserves_document_and_unsaved_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("note.md");
+        fs::write(&path, "original").unwrap();
+        let mut app = opened_app(dir.path(), &path);
+        edit_active(&mut app, "edited");
+        let _ = app.update(Message::ToggleSidebar);
+        assert!(!app.sidebar_visible);
+        assert!(app.active_document().unwrap().dirty());
+        assert_eq!(
+            app.active_document().unwrap().content.markdown(),
+            "editedoriginal"
+        );
+        let _ = app.update(Message::ToggleSidebar);
+        assert!(app.sidebar_visible);
+        assert_eq!(app.active_document().unwrap().path, path);
+    }
+
+    #[test]
+    fn switching_reuses_tabs_and_preserves_each_draft() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = dir.path().join("first.md");
+        let second = dir.path().join("second.md");
+        fs::write(&first, "original").unwrap();
+        fs::write(&second, "second").unwrap();
+        let mut app = opened_app(dir.path(), &first);
+        edit_active(&mut app, "unsaved");
+        let _ = app.update(Message::OpenFile(second.clone()));
+        assert!(app.dialog.is_none());
+        edit_active(&mut app, "changed");
+        let _ = app.update(Message::OpenFile(first.clone()));
+        assert_eq!(app.tabs.len(), 2);
+        assert_eq!(
+            app.active_document().unwrap().content.markdown(),
+            "unsavedoriginal"
+        );
+        let _ = app.update(Message::SelectTab(second.clone()));
+        assert_eq!(
+            app.active_document().unwrap().content.markdown(),
+            "changedsecond"
+        );
+        assert!(app.tabs.iter().all(Document::dirty));
+        assert!(app.save());
+        assert_eq!(fs::read_to_string(second).unwrap(), "changedsecond");
+        assert!(app.tabs[0].dirty());
+        assert!(!app.tabs[1].dirty());
+    }
+
+    #[test]
+    fn toolbar_formats_only_the_active_tabs_selected_block() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = dir.path().join("first.md");
+        let second = dir.path().join("second.md");
+        fs::write(&first, "first").unwrap();
+        fs::write(&second, "second").unwrap();
+        let mut app = opened_app(dir.path(), &first);
+        let _ = app.update(Message::Inline(
+            first.clone(),
+            inline_editor::Message::Select(0),
+        ));
+        app.open_file(second.clone());
+        let _ = app.update(Message::Inline(
+            second.clone(),
+            inline_editor::Message::Select(0),
+        ));
+        let _ = app.update(Message::Format(inline_editor::Format::Heading1));
+        assert_eq!(app.tabs[0].content.markdown(), "first");
+        assert_eq!(app.tabs[1].content.markdown(), "# second");
+        assert!(!app.tabs[0].dirty());
+        assert!(app.tabs[1].dirty());
+        assert!(app.save());
+        assert_eq!(fs::read_to_string(second).unwrap(), "# second");
+    }
+
+    #[test]
+    fn creating_and_closing_tabs_keeps_other_drafts() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = dir.path().join("first.md");
+        fs::write(&first, "original").unwrap();
+        let mut app = opened_app(dir.path(), &first);
+        edit_active(&mut app, "draft");
+        app.selected = Some(dir.path().to_path_buf());
+        let _ = app.update(Message::NewFile);
+        let _ = app.update(Message::InputChanged("new".into()));
+        let _ = app.update(Message::SubmitInput);
+        let second = dir.path().join("new.md");
+        assert_eq!(app.tabs.len(), 2);
+        assert_eq!(app.active_document().unwrap().path, second);
+        let _ = app.update(Message::CloseTab(second));
+        assert_eq!(app.tabs.len(), 1);
+        assert_eq!(app.active_document().unwrap().path, first);
+        assert_eq!(
+            app.active_document().unwrap().content.markdown(),
+            "draftoriginal"
+        );
+        assert!(app.active_document().unwrap().dirty());
+    }
+
+    #[test]
+    fn deleting_an_inactive_dirty_tab_does_not_close_the_active_tab() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = dir.path().join("first.md");
+        let second = dir.path().join("second.md");
+        fs::write(&first, "one").unwrap();
+        fs::write(&second, "two").unwrap();
+        let mut app = opened_app(dir.path(), &first);
+        edit_active(&mut app, "draft");
+        let _ = app.update(Message::OpenFile(second.clone()));
+        app.selected = Some(first.clone());
+        let _ = app.update(Message::Delete);
+        let _ = app.update(Message::ConfirmDelete);
+        assert!(matches!(&app.dialog, Some(Dialog::Unsaved { path, .. }) if path == &first));
+        let _ = app.update(Message::DiscardAndContinue);
+        assert!(!first.exists());
+        assert_eq!(app.tabs.len(), 1);
+        assert_eq!(app.active_document().unwrap().path, second);
+    }
+
+    #[test]
+    fn closing_inactive_dirty_tab_handles_conflict_without_losing_draft() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = dir.path().join("first.md");
+        let second = dir.path().join("second.md");
+        fs::write(&first, "original").unwrap();
+        fs::write(&second, "second").unwrap();
+        let mut app = opened_app(dir.path(), &first);
+        edit_active(&mut app, "unsaved");
+        let _ = app.update(Message::OpenFile(second.clone()));
+        fs::write(&first, "external").unwrap();
+        let _ = app.update(Message::CloseTab(first.clone()));
+        assert!(matches!(&app.dialog, Some(Dialog::Unsaved { path, .. }) if path == &first));
+        let _ = app.update(Message::SaveAndContinue);
+        assert!(matches!(app.dialog, Some(Dialog::Unsaved { .. })));
+        assert_eq!(fs::read_to_string(&first).unwrap(), "external");
+        assert_eq!(app.tabs[0].content.markdown(), "unsavedoriginal");
+        let _ = app.update(Message::CancelDialog);
+        assert_eq!(app.active_document().unwrap().path, second);
+        assert_eq!(app.tabs.len(), 2);
+        let _ = app.update(Message::CloseTab(first));
+        let _ = app.update(Message::DiscardAndContinue);
+        assert_eq!(app.tabs.len(), 1);
+        assert_eq!(app.active_document().unwrap().path, second);
+    }
+
+    #[test]
+    fn exit_prompts_each_dirty_tab_and_cancel_preserves_discarded_drafts() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = dir.path().join("first.md");
+        let second = dir.path().join("second.md");
+        fs::write(&first, "one").unwrap();
+        fs::write(&second, "two").unwrap();
+        let mut app = opened_app(dir.path(), &first);
+        edit_active(&mut app, "A");
+        let _ = app.update(Message::OpenFile(second.clone()));
+        edit_active(&mut app, "B");
+        let _ = app.update(Message::Close);
+        assert!(matches!(&app.dialog, Some(Dialog::Unsaved { path, .. }) if path == &first));
+        let _ = app.update(Message::DiscardAndContinue);
+        assert!(matches!(&app.dialog, Some(Dialog::Unsaved { path, .. }) if path == &second));
+        let _ = app.update(Message::CancelDialog);
+        assert_eq!(app.tabs[0].content.markdown(), "Aone");
+        assert_eq!(app.tabs[1].content.markdown(), "Btwo");
+        assert!(app.tabs.iter().all(Document::dirty));
+        let _ = app.update(Message::Close);
+        let _ = app.update(Message::SaveAndContinue);
+        assert_eq!(fs::read_to_string(&first).unwrap(), "Aone");
+        assert!(matches!(&app.dialog, Some(Dialog::Unsaved { path, .. }) if path == &second));
+        let _ = app.update(Message::DiscardAndContinue);
+        assert!(app.dialog.is_none());
+    }
+
+    #[test]
+    fn rename_folder_keeps_all_open_documents_and_unsaved_content() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("old");
+        fs::create_dir(&folder).unwrap();
+        let path = folder.join("note.md");
+        let other = folder.join("other.md");
+        fs::write(&path, "original").unwrap();
+        fs::write(&other, "other").unwrap();
+        let mut app = opened_app(dir.path(), &path);
+        edit_active(&mut app, "unsaved");
+        let _ = app.update(Message::OpenFile(other));
+        app.expanded.insert(folder.clone());
+        app.refresh().unwrap();
+        app.selected = Some(folder);
+        app.submit_input(InputKind::Rename, "new").unwrap();
+        let renamed = dir.path().join("new").join("note.md");
+        assert_eq!(app.tabs[0].path, renamed);
+        assert_eq!(
+            app.active_document().unwrap().path,
+            dir.path().join("new").join("other.md")
+        );
+        assert!(app.tabs[0].dirty());
+        let _ = app.update(Message::SelectTab(renamed.clone()));
+        assert!(app.save());
+        assert_eq!(fs::read_to_string(renamed).unwrap(), "unsavedoriginal");
+    }
+
+    #[test]
+    fn attachments_persist_with_tabs_and_folder_rename() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("old");
+        fs::create_dir(&folder).unwrap();
+        let first = folder.join("first.md");
+        let second = folder.join("second.md");
+        let source = dir.path().join("한글 #.txt");
+        fs::write(&first, "first").unwrap();
+        fs::write(&second, "second").unwrap();
+        fs::write(&source, "attachment").unwrap();
+        let mut app = opened_app(dir.path(), &first);
+        edit_active(&mut app, "draft ");
+        let markdown = files::copy_attachment(&first, &source).unwrap();
+        app.tabs[0].content.append_attachment(&markdown).unwrap();
+        let expected = format!("draft first\n\n{markdown}\n");
+        assert_eq!(app.tabs[0].content.markdown(), expected);
+        assert!(app.tabs[0].dirty());
+        app.open_file(second.clone());
+        assert_eq!(app.active_document().unwrap().content.markdown(), "second");
+        app.selected = Some(folder);
+        app.submit_input(InputKind::Rename, "new").unwrap();
+        let renamed = dir.path().join("new").join("first.md");
+        app.select_tab(&renamed);
+        assert!(app.save());
+        assert_eq!(fs::read_to_string(&renamed).unwrap(), expected);
+        assert_eq!(
+            fs::read(
+                dir.path()
+                    .join("new")
+                    .join("attachments")
+                    .join("한글 #.txt")
+            )
+            .unwrap(),
+            b"attachment"
+        );
+        let reopened = Document::new(renamed, expected.clone());
+        assert_eq!(reopened.content.markdown(), expected);
+        assert!(!reopened.dirty());
+    }
+
+    #[test]
+    fn opening_invalid_attachment_reports_error_without_changing_document() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("note.md");
+        let source = "[파일](attachments/missing.pdf)";
+        fs::write(&path, source).unwrap();
+        fs::create_dir(dir.path().join("attachments")).unwrap();
+        let mut app = opened_app(dir.path(), &path);
+        let _ = app.update(Message::Inline(
+            path,
+            inline_editor::Message::OpenAttachment("attachments/missing.pdf".into()),
+        ));
+        assert!(app.status.starts_with("첨부 파일 열기 실패:"));
+        assert_eq!(app.active_document().unwrap().content.markdown(), source);
+        assert!(!app.active_document().unwrap().dirty());
+    }
+
+    #[test]
+    fn creates_edits_saves_and_deletes_a_document() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = App {
+            root: Some(dir.path().to_path_buf()),
+            selected: Some(dir.path().to_path_buf()),
+            ..App::default()
+        };
+        app.refresh().unwrap();
+
+        let _ = app.update(Message::NewFile);
+        let _ = app.update(Message::InputChanged("note".into()));
+        let _ = app.update(Message::SubmitInput);
+        let path = dir.path().join("note.md");
+        assert_eq!(app.active_document().unwrap().path, path);
+        edit_active(&mut app, "# Hello");
+        assert!(app.active_document().unwrap().dirty());
+        let _ = app.update(Message::Save);
+        assert_eq!(fs::read_to_string(&path).unwrap(), "# Hello");
+        assert!(!app.active_document().unwrap().dirty());
+
+        let _ = app.update(Message::Delete);
+        assert!(matches!(app.dialog, Some(Dialog::Delete { .. })));
+        let _ = app.update(Message::ConfirmDelete);
+        assert!(!path.exists());
+        assert!(app.active.is_none());
+    }
+
+    #[test]
+    fn deleting_edited_document_requires_both_confirmations() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("note.md");
+        fs::write(&path, "original").unwrap();
+        let mut app = opened_app(dir.path(), &path);
+        edit_active(&mut app, "unsaved");
+        let _ = app.update(Message::Delete);
+        let _ = app.update(Message::ConfirmDelete);
+        assert!(matches!(
+            app.dialog,
+            Some(Dialog::Unsaved {
+                pending: Pending::Delete { .. },
+                ..
+            })
+        ));
+        let _ = app.update(Message::CancelDialog);
+        assert!(path.exists());
+        assert_eq!(
+            app.active_document().unwrap().content.markdown(),
+            "unsavedoriginal"
+        );
+    }
+}

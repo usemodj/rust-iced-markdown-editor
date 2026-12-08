@@ -1,0 +1,18 @@
+[package]
+name = "rust-iced-markdown-editor"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+iced = { version = "0.14", features = ["markdown", "image-without-codecs"] }
+iced_aw = { version = "0.14.1", default-features = false, features = ["menu"] }
+iced_fonts = { version = "0.3", features = ["codicon"] }
+image = { version = "0.25", default-features = false, features = ["ico", "jpeg", "gif", "webp"] }
+open = { version = "5.4.4", features = ["shellexecute-on-windows"] }
+percent-encoding = "2"
+pulldown-cmark = "0.12"
+rfd = "0.16"
+tempfile = "3"
+
+[build-dependencies]
+winresource = "0.1"
