@@ -12,12 +12,18 @@ use std::{
 use iced::{
     Alignment, Color, Element, Font, Length, Subscription, Task, Theme, color, keyboard,
     widget::{
-        button, column, container, image as iced_image, row, scrollable, space, text, text_input,
-        tooltip,
+        button, column, container, image as iced_image, mouse_area, row, scrollable, space, text,
+        text_input, tooltip,
     },
 };
 use iced_aw::{menu, menu_bar};
 use iced_fonts::codicon;
+
+const ACTIVITY_BAR_WIDTH: f32 = 54.0;
+const SIDEBAR_MIN_WIDTH: f32 = 160.0;
+const SIDEBAR_MAX_WIDTH: f32 = 600.0;
+const SIDEBAR_RESIZE_HANDLE_WIDTH: f32 = 6.0;
+const SIDEBAR_RESIZE_GRAB_OFFSET: f32 = SIDEBAR_RESIZE_HANDLE_WIDTH / 2.0;
 
 #[derive(Debug, Clone)]
 struct TreeEntry {
@@ -65,6 +71,8 @@ enum Message {
     OpenFile(PathBuf),
     SelectTab(PathBuf),
     CloseTab(PathBuf),
+    RenameEntry(PathBuf),
+    HoverEntry(Option<PathBuf>),
     ToggleSidebar,
     ToggleSourceView,
     SelectRoot,
@@ -78,6 +86,12 @@ enum Message {
     Attach,
     Format(inline_editor::Format),
     Inline(PathBuf, inline_editor::Message),
+    RenameInputChanged(String),
+    SubmitInlineRename,
+    CancelInlineRename,
+    StartSidebarResize,
+    SidebarPointerMoved(f32),
+    EndSidebarResize,
     InputChanged(String),
     SubmitInput,
     ConfirmDelete,
@@ -99,6 +113,10 @@ struct App {
     status: String,
     sidebar_visible: bool,
     image_preview: Option<(PathBuf, Result<iced::widget::image::Handle, String>)>,
+    hovered_entry: Option<PathBuf>,
+    inline_rename: Option<(PathBuf, String)>,
+    sidebar_width: f32,
+    sidebar_resizing: bool,
 }
 
 struct Document {
@@ -136,6 +154,10 @@ impl Default for App {
             status: "폴더를 열어 마크다운 문서를 편집하세요.".into(),
             sidebar_visible: true,
             image_preview: None,
+            hovered_entry: None,
+            inline_rename: None,
+            sidebar_width: 260.0,
+            sidebar_resizing: false,
         }
     }
 }
@@ -438,6 +460,18 @@ impl App {
     }
 
     fn update(&mut self, message: Message) -> Task<Message> {
+        if self.inline_rename.is_some()
+            && !matches!(
+                message,
+                Message::RenameInputChanged(_)
+                    | Message::SubmitInlineRename
+                    | Message::CancelInlineRename
+                    | Message::Keyboard(_)
+                    | Message::Close
+            )
+        {
+            return Task::none();
+        }
         if self.dialog.is_some()
             && !matches!(
                 message,
@@ -458,7 +492,35 @@ impl App {
             Message::OpenFile(path) => self.open_file(path),
             Message::SelectTab(path) => self.select_tab(&path),
             Message::CloseTab(path) => return self.request(Pending::CloseTab(path)),
-            Message::ToggleSidebar => self.sidebar_visible = !self.sidebar_visible,
+            Message::RenameEntry(path) => {
+                if self.tree.iter().any(|entry| entry.path == path) {
+                    let value = path
+                        .file_name()
+                        .unwrap_or_default()
+                        .to_string_lossy()
+                        .into_owned();
+                    self.selected = Some(path.clone());
+                    self.inline_rename = Some((path, value));
+                    return iced::widget::operation::focus("tree-rename-input");
+                } else {
+                    self.status = "이름을 변경할 항목이 트리에 없습니다.".into();
+                }
+            }
+            Message::HoverEntry(path) => self.hovered_entry = path,
+            Message::ToggleSidebar => {
+                self.sidebar_visible = !self.sidebar_visible;
+                self.sidebar_resizing = false;
+            }
+            Message::StartSidebarResize => {
+                self.sidebar_resizing = true;
+            }
+            Message::SidebarPointerMoved(x) => {
+                if self.sidebar_resizing {
+                    self.sidebar_width = (x - ACTIVITY_BAR_WIDTH - SIDEBAR_RESIZE_GRAB_OFFSET)
+                        .clamp(SIDEBAR_MIN_WIDTH, SIDEBAR_MAX_WIDTH);
+                }
+            }
+            Message::EndSidebarResize => self.sidebar_resizing = false,
             Message::ToggleSourceView => {
                 if let Some(index) = self.active {
                     let source_view = !self.tabs[index].content.is_source_view();
@@ -476,7 +538,10 @@ impl App {
                     });
                 }
             }
-            Message::Close => return self.request(Pending::Exit),
+            Message::Close => {
+                self.inline_rename = None;
+                return self.request(Pending::Exit);
+            }
             Message::ToggleFolder(path) => {
                 self.selected = Some(path.clone());
                 if !self.expanded.remove(&path) {
@@ -647,6 +712,21 @@ impl App {
                     *current = value;
                 }
             }
+            Message::RenameInputChanged(value) => {
+                if let Some((_, current)) = &mut self.inline_rename {
+                    *current = value;
+                }
+            }
+            Message::SubmitInlineRename => {
+                if let Some((path, value)) = self.inline_rename.clone() {
+                    self.selected = Some(path);
+                    match self.submit_input(InputKind::Rename, &value) {
+                        Ok(()) => self.inline_rename = None,
+                        Err(error) => self.status = error,
+                    }
+                }
+            }
+            Message::CancelInlineRename => self.inline_rename = None,
             Message::SubmitInput => {
                 if let Some(Dialog::Input { kind, value }) = self.dialog.clone() {
                     match self.submit_input(kind, &value) {
@@ -685,6 +765,15 @@ impl App {
             }
             Message::CancelDialog => self.dialog = None,
             Message::Keyboard(keyboard::Event::KeyPressed { key, modifiers, .. }) => {
+                if self.inline_rename.is_some() {
+                    if matches!(
+                        key.as_ref(),
+                        keyboard::Key::Named(keyboard::key::Named::Escape)
+                    ) {
+                        return self.update(Message::CancelInlineRename);
+                    }
+                    return Task::none();
+                }
                 if modifiers.command() {
                     match key.as_ref() {
                         keyboard::Key::Character("s" | "S") => {
@@ -703,8 +792,14 @@ impl App {
     }
 
     fn subscription(&self) -> Subscription<Message> {
+        let sidebar_resize = if self.sidebar_resizing {
+            iced::event::listen_with(sidebar_resize_event)
+        } else {
+            Subscription::none()
+        };
         Subscription::batch([
             keyboard::listen().map(Message::Keyboard),
+            sidebar_resize,
             iced::window::close_requests().map(|_| Message::Close),
         ])
     }
@@ -752,7 +847,7 @@ impl App {
                 Message::ToggleSidebar,
                 self.sidebar_visible,
             )]
-            .width(54)
+            .width(ACTIVITY_BAR_WIDTH)
             .padding([10, 8])
             .height(Length::Fill),
         )
@@ -783,6 +878,17 @@ impl App {
             );
             for entry in &self.tree {
                 let name = entry.path.file_name().unwrap_or_default().to_string_lossy();
+                let label: Element<'_, Message> = match &self.inline_rename {
+                    Some((path, value)) if path == &entry.path => text_input("", value)
+                        .id("tree-rename-input")
+                        .on_input(Message::RenameInputChanged)
+                        .on_submit(Message::SubmitInlineRename)
+                        .size(13)
+                        .padding([2, 4])
+                        .width(Length::Fill)
+                        .into(),
+                    _ => text(name).size(13).into(),
+                };
                 let expanded = self.expanded.contains(&entry.path);
                 let chevron: Element<'_, Message> = if entry.directory {
                     if expanded {
@@ -810,21 +916,38 @@ impl App {
                     Message::OpenFile(entry.path.clone())
                 };
                 let selected = self.selected.as_ref() == Some(&entry.path);
+                let hovered = self.hovered_entry.as_ref() == Some(&entry.path);
                 items = items.push(
-                    button(
-                        row![
-                            space::horizontal().width(14.0 * (entry.depth + 1) as f32),
-                            chevron,
-                            icon.size(16),
-                            text(name).size(13),
-                        ]
-                        .spacing(4)
-                        .align_y(Alignment::Center),
+                    mouse_area(
+                        container(
+                            row![
+                                space::horizontal().width(14.0 * (entry.depth + 1) as f32),
+                                chevron,
+                                icon.size(16),
+                                label,
+                            ]
+                            .spacing(4)
+                            .align_y(Alignment::Center),
+                        )
+                        .width(Length::Fill)
+                        .padding([4, 10])
+                        .style(move |_| container::Style {
+                            background: if hovered {
+                                Some(color!(0x454545).into())
+                            } else if selected {
+                                Some(color!(0x37373d).into())
+                            } else {
+                                None
+                            },
+                            text_color: Some(color!(0xcccccc)),
+                            ..container::Style::default()
+                        }),
                     )
                     .on_press(message)
-                    .width(Length::Fill)
-                    .padding([4, 10])
-                    .style(move |_, status| chrome_button_style(status, selected)),
+                    .on_double_click(Message::RenameEntry(entry.path.clone()))
+                    .on_enter(Message::HoverEntry(Some(entry.path.clone())))
+                    .on_exit(Message::HoverEntry(None))
+                    .interaction(iced::mouse::Interaction::Pointer),
                 );
             }
         } else {
@@ -855,7 +978,7 @@ impl App {
             .padding([8, 6]),
             scrollable(items).height(Length::Fill),
         ])
-        .width(260)
+        .width(self.sidebar_width)
         .height(Length::Fill)
         .style(|_| container::background(color!(0x252526)));
 
@@ -1100,7 +1223,16 @@ impl App {
 
         let mut workspace = row![activity_bar].height(Length::Fill);
         if self.sidebar_visible {
-            workspace = workspace.push(sidebar);
+            workspace = workspace.push(sidebar).push(
+                mouse_area(
+                    container(space::horizontal())
+                        .width(SIDEBAR_RESIZE_HANDLE_WIDTH)
+                        .height(Length::Fill)
+                        .style(|_| container::background(color!(0x3c3c3c))),
+                )
+                .on_press(Message::StartSidebarResize)
+                .interaction(iced::mouse::Interaction::ResizingHorizontally),
+            );
         }
         workspace = workspace.push(
             container(main)
@@ -1190,6 +1322,21 @@ impl App {
             .width(Length::Fill)
             .style(container::rounded_box)
             .into()
+    }
+}
+
+fn sidebar_resize_event(
+    event: iced::event::Event,
+    _status: iced::event::Status,
+    _window: iced::window::Id,
+) -> Option<Message> {
+    match event {
+        iced::Event::Mouse(iced::mouse::Event::CursorMoved { position }) => {
+            Some(Message::SidebarPointerMoved(position.x))
+        }
+        iced::Event::Mouse(iced::mouse::Event::ButtonReleased(iced::mouse::Button::Left))
+        | iced::Event::Mouse(iced::mouse::Event::CursorLeft) => Some(Message::EndSidebarResize),
+        _ => None,
     }
 }
 
@@ -1395,6 +1542,26 @@ mod tests {
     }
 
     #[test]
+    fn sidebar_width_tracks_drag_and_stays_within_limits() {
+        let mut app = App::default();
+        let _ = app.update(Message::StartSidebarResize);
+        let _ = app.update(Message::SidebarPointerMoved(500.0));
+        assert_eq!(app.sidebar_width, 443.0);
+        let _ = app.update(Message::EndSidebarResize);
+        let _ = app.update(Message::SidebarPointerMoved(100.0));
+        assert_eq!(app.sidebar_width, 443.0);
+
+        let _ = app.update(Message::StartSidebarResize);
+        let _ = app.update(Message::SidebarPointerMoved(1000.0));
+        assert_eq!(app.sidebar_width, SIDEBAR_MAX_WIDTH);
+        let _ = app.update(Message::EndSidebarResize);
+        let _ = app.update(Message::StartSidebarResize);
+        let _ = app.update(Message::SidebarPointerMoved(0.0));
+        assert_eq!(app.sidebar_width, SIDEBAR_MIN_WIDTH);
+        let _ = app.update(Message::EndSidebarResize);
+    }
+
+    #[test]
     fn switching_reuses_tabs_and_preserves_each_draft() {
         let dir = tempfile::tempdir().unwrap();
         let first = dir.path().join("first.md");
@@ -1573,6 +1740,52 @@ mod tests {
         let _ = app.update(Message::SelectTab(renamed.clone()));
         assert!(app.save());
         assert_eq!(fs::read_to_string(renamed).unwrap(), "unsavedoriginal");
+    }
+
+    #[test]
+    fn double_clicking_tree_files_and_folders_starts_rename() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("note.md");
+        let folder = dir.path().join("docs");
+        fs::write(&file, "").unwrap();
+        fs::create_dir(&folder).unwrap();
+        let mut app = App {
+            root: Some(dir.path().to_path_buf()),
+            ..App::default()
+        };
+        app.refresh().unwrap();
+
+        for path in [&file, &folder] {
+            let name = path.file_name().unwrap().to_string_lossy().into_owned();
+            let _ = app.update(Message::RenameEntry(path.to_path_buf()));
+            assert_eq!(
+                app.inline_rename.as_ref(),
+                Some(&(path.to_path_buf(), name))
+            );
+            assert!(app.dialog.is_none());
+            let _ = app.update(Message::CancelInlineRename);
+        }
+    }
+
+    #[test]
+    fn inline_rename_commits_file_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("note.md");
+        let renamed = dir.path().join("renamed.md");
+        fs::write(&file, "").unwrap();
+        let mut app = App {
+            root: Some(dir.path().to_path_buf()),
+            ..App::default()
+        };
+        app.refresh().unwrap();
+        let _ = app.update(Message::RenameEntry(file.clone()));
+        let _ = app.update(Message::RenameInputChanged("renamed.md".into()));
+        let _ = app.update(Message::SubmitInlineRename);
+
+        assert!(renamed.exists());
+        assert!(!file.exists());
+        assert!(app.inline_rename.is_none());
+        assert_eq!(app.selected.as_ref(), Some(&renamed));
     }
 
     #[test]
