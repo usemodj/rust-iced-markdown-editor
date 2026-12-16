@@ -1,4 +1,5 @@
 use std::{
+    fs::File,
     io::BufReader,
     path::{Path, PathBuf},
 };
@@ -11,6 +12,7 @@ use iced::{
     },
 };
 use iced_fonts::codicon;
+use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
 use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
 
 use crate::files;
@@ -19,9 +21,11 @@ use crate::files;
 pub enum Message {
     Select(usize),
     Edit(text_editor::Action),
+    SourceEdit(text_editor::Action),
     Finish,
     SaveAttachment(String),
     OpenAttachment(String),
+    OpenWikiLink(String),
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -37,6 +41,7 @@ pub enum Format {
     InlineCode,
     CodeBlock,
     Link,
+    WikiLink,
 }
 
 struct Attachment {
@@ -58,7 +63,8 @@ impl Block {
         let rendered = if requires_source_view(&source) {
             Vec::new()
         } else {
-            markdown::parse(&source).collect()
+            let rendered_source = render_wiki_links(&source);
+            markdown::parse(&rendered_source).collect()
         };
         Self {
             source,
@@ -74,6 +80,114 @@ impl Block {
             attachment.preview = Some(load_preview(document, &attachment.destination));
         }
     }
+}
+
+fn render_wiki_links(source: &str) -> String {
+    let mut text_ranges = Vec::new();
+    let mut pending_text: Option<std::ops::Range<usize>> = None;
+    let mut code_depth = 0usize;
+    let mut link_depth = 0usize;
+
+    for (event, range) in Parser::new_ext(source, parser_options()).into_offset_iter() {
+        if matches!(&event, Event::Text(_)) && code_depth == 0 && link_depth == 0 {
+            if let Some(pending) = &mut pending_text
+                && pending.end == range.start
+            {
+                pending.end = range.end;
+            } else {
+                if let Some(pending) = pending_text.take() {
+                    text_ranges.push(pending);
+                }
+                pending_text = Some(range);
+            }
+        } else {
+            if let Some(pending) = pending_text.take() {
+                text_ranges.push(pending);
+            }
+            match event {
+                Event::Start(Tag::CodeBlock(_)) => code_depth += 1,
+                Event::End(TagEnd::CodeBlock) => code_depth = code_depth.saturating_sub(1),
+                Event::Start(Tag::Link { .. } | Tag::Image { .. }) => link_depth += 1,
+                Event::End(TagEnd::Link | TagEnd::Image) => {
+                    link_depth = link_depth.saturating_sub(1);
+                }
+                _ => {}
+            }
+        }
+    }
+    if let Some(pending) = pending_text {
+        text_ranges.push(pending);
+    }
+
+    let replacements: Vec<_> = text_ranges
+        .into_iter()
+        .filter_map(|range| {
+            let text = &source[range.clone()];
+            let rendered = render_wiki_text(text);
+            (rendered != text).then_some((range, rendered))
+        })
+        .collect();
+
+    let mut rendered = source.to_owned();
+    for (range, replacement) in replacements.into_iter().rev() {
+        rendered.replace_range(range, &replacement);
+    }
+    rendered
+}
+
+fn render_wiki_text(source: &str) -> String {
+    let mut rendered = String::new();
+    let mut copied_until = 0;
+    let mut search_from = 0;
+
+    while let Some(open_relative) = source[search_from..].find("[[") {
+        let open = search_from + open_relative;
+        let escaped = source[..open]
+            .chars()
+            .rev()
+            .take_while(|character| *character == '\\')
+            .count()
+            % 2
+            == 1;
+        if escaped {
+            search_from = open + 2;
+            continue;
+        }
+
+        let Some(close_relative) = source[open + 2..].find("]]") else {
+            break;
+        };
+        let close = open + 2 + close_relative;
+        let target = source[open + 2..close].trim();
+        if target.is_empty()
+            || target
+                .chars()
+                .any(|character| matches!(character, '[' | ']' | '\n' | '\r'))
+        {
+            search_from = open + 2;
+            continue;
+        }
+
+        rendered.push_str(&source[copied_until..open]);
+        rendered.push('[');
+        rendered.push_str(
+            &target
+                .replace('\\', "\\\\")
+                .replace('[', "\\[")
+                .replace(']', "\\]"),
+        );
+        rendered.push_str("](cozywiki:");
+        rendered.push_str(&utf8_percent_encode(target, NON_ALPHANUMERIC).to_string());
+        rendered.push(')');
+        copied_until = close + 2;
+        search_from = copied_until;
+    }
+
+    if copied_until == 0 {
+        return source.to_owned();
+    }
+    rendered.push_str(&source[copied_until..]);
+    rendered
 }
 
 fn parse_attachment(source: &str) -> Option<Attachment> {
@@ -114,6 +228,15 @@ fn parse_attachment(source: &str) -> Option<Attachment> {
 
 fn load_preview(document: &Path, destination: &str) -> Result<image::Handle, String> {
     let file = files::read_attachment(document, destination).map_err(|error| error.to_string())?;
+    decode_preview(file)
+}
+
+pub fn load_image_preview(path: &Path) -> Result<image::Handle, String> {
+    let file = files::open_regular_file(path).map_err(|error| error.to_string())?;
+    decode_preview(file)
+}
+
+fn decode_preview(file: File) -> Result<image::Handle, String> {
     let mut reader = ::image::ImageReader::new(BufReader::new(file))
         .with_guessed_format()
         .map_err(|error| error.to_string())?;
@@ -170,6 +293,7 @@ pub struct InlineEditor {
     blocks: Vec<Block>,
     active: Option<usize>,
     content: text_editor::Content,
+    source_content: Option<text_editor::Content>,
     document_path: Option<PathBuf>,
 }
 
@@ -179,8 +303,25 @@ impl InlineEditor {
             blocks: split_blocks(source),
             active: None,
             content: text_editor::Content::new(),
+            source_content: None,
             document_path: None,
         }
+    }
+
+    pub fn set_source_view(&mut self, enabled: bool) {
+        if enabled {
+            if self.source_content.is_none() {
+                self.source_content = Some(text_editor::Content::with_text(&self.markdown()));
+            }
+        } else if let Some(source) = self.source_content.take() {
+            self.blocks = split_blocks(&source.text());
+            self.active = None;
+            self.load_previews();
+        }
+    }
+
+    pub fn is_source_view(&self) -> bool {
+        self.source_content.is_some()
     }
 
     pub fn set_document_path(&mut self, path: PathBuf) {
@@ -233,11 +374,17 @@ impl InlineEditor {
         }
         self.blocks = blocks;
         self.active = None;
+        if self.source_content.is_some() {
+            self.source_content = Some(text_editor::Content::with_text(&source));
+        }
         self.load_previews();
         Ok(())
     }
 
     pub fn markdown(&self) -> String {
+        if let Some(source) = &self.source_content {
+            return source.text();
+        }
         let mut result = String::new();
         for (index, block) in self.blocks.iter().enumerate() {
             if self.active == Some(index) {
@@ -250,7 +397,7 @@ impl InlineEditor {
     }
 
     pub fn is_editing(&self) -> bool {
-        self.active.is_some()
+        self.active.is_some() && self.source_content.is_none()
     }
 
     pub fn format(&mut self, format: Format) -> Result<Task<Message>, &'static str> {
@@ -395,6 +542,7 @@ impl InlineEditor {
                     match format {
                         Format::InlineCode => "코드",
                         Format::Link => "링크 텍스트",
+                        Format::WikiLink => "페이지",
                         _ => "텍스트",
                     }
                 } else {
@@ -427,6 +575,7 @@ impl InlineEditor {
                         (format!("{fence}{padding}"), format!("{padding}{fence}"))
                     }
                     Format::Link => ("[".to_owned(), "](https://example.com)".to_owned()),
+                    Format::WikiLink => ("[[".to_owned(), "]]".to_owned()),
                     _ => unreachable!(),
                 };
                 let selected_start = start_offset + prefix.len();
@@ -473,6 +622,11 @@ impl InlineEditor {
                     self.content.perform(action);
                 }
             }
+            Message::SourceEdit(action) => {
+                if let Some(source) = &mut self.source_content {
+                    source.perform(action);
+                }
+            }
             Message::Finish => {
                 self.blocks = split_blocks(&self.markdown());
                 self.active = None;
@@ -506,12 +660,28 @@ impl InlineEditor {
                 self.active = Some(selected);
                 return iced::widget::operation::focus("inline-markdown-editor");
             }
-            Message::SaveAttachment(_) | Message::OpenAttachment(_) => {}
+            Message::SaveAttachment(_) | Message::OpenAttachment(_) | Message::OpenWikiLink(_) => {}
         }
         Task::none()
     }
 
     pub fn view(&self) -> Element<'_, Message> {
+        if let Some(source) = &self.source_content {
+            return container(
+                text_editor(source)
+                    .id("markdown-source-editor")
+                    .on_action(Message::SourceEdit)
+                    .font(Font::MONOSPACE)
+                    .size(14)
+                    .padding(12)
+                    .height(Length::Fill),
+            )
+            .padding([16, 24])
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .into();
+        }
+
         let mut document = column![].spacing(6).padding([16, 24]).width(Length::Fill);
         for (index, block) in self.blocks.iter().enumerate() {
             if self.active == Some(index) {
@@ -602,8 +772,11 @@ impl InlineEditor {
                     };
                     text(label).size(16).into()
                 } else {
-                    markdown::view(&block.rendered, Theme::Dark)
-                        .map(move |_| Message::Select(index))
+                    markdown::view(&block.rendered, Theme::Dark).map(move |url| {
+                        url.strip_prefix("cozywiki:")
+                            .map(|target| Message::OpenWikiLink(target.to_owned()))
+                            .unwrap_or(Message::Select(index))
+                    })
                 };
                 document = document.push(
                     mouse_area(container(rendered).width(Length::Fill).padding([8, 12]))
@@ -708,6 +881,22 @@ mod tests {
         select_range(&mut editor, (0, 2), (0, 10));
         let _ = editor.format(Format::Link).unwrap();
         assert_eq!(editor.markdown(), r"a [\[한글\]](https://example.com) b");
+    }
+
+    #[test]
+    fn formatting_inserts_wikilinks_for_placeholders_and_selected_page_names() {
+        let mut empty = InlineEditor::new("");
+        let _ = empty.update(Message::Select(0));
+        let _ = empty.format(Format::WikiLink).unwrap();
+        assert_eq!(empty.markdown(), "[[페이지]]");
+        assert_eq!(empty.content.selection().as_deref(), Some("페이지"));
+
+        let mut selected = InlineEditor::new("Page Title");
+        let _ = selected.update(Message::Select(0));
+        select_range(&mut selected, (0, 0), (0, 10));
+        let _ = selected.format(Format::WikiLink).unwrap();
+        assert_eq!(selected.markdown(), "[[Page Title]]");
+        assert_eq!(selected.content.selection().as_deref(), Some("Page Title"));
     }
 
     #[test]
@@ -847,6 +1036,29 @@ mod tests {
             assert!(Block::new(source.into()).rendered.is_empty(), "{source}");
         }
         assert!(!Block::new("# 제목\n".into()).rendered.is_empty());
+    }
+
+    #[test]
+    fn wikilinks_render_as_links_without_changing_code_or_source() {
+        let source = "Read [[folder/Page One]] and `[[inline]]`.\n\n```md\n[[fenced]]\n```\n\n[already [[linked]]](https://example.com)";
+        let rendered = render_wiki_links(source);
+        assert!(
+            rendered.contains("[folder/Page One](cozywiki:folder%2FPage%20One)"),
+            "{rendered:?}"
+        );
+        assert!(rendered.contains("`[[inline]]`"));
+        assert!(rendered.contains("```md\n[[fenced]]\n```"));
+        assert!(rendered.contains("[already [[linked]]](https://example.com)"));
+        let links: Vec<_> = Parser::new_ext(&rendered, parser_options())
+            .filter_map(|event| match event {
+                Event::Start(Tag::Link { dest_url, .. }) => Some(dest_url.to_string()),
+                _ => None,
+            })
+            .collect();
+        assert!(links.contains(&"cozywiki:folder%2FPage%20One".to_owned()));
+
+        let editor = InlineEditor::new(source);
+        assert_eq!(editor.markdown(), source);
     }
 
     #[test]

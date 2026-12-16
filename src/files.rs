@@ -1,7 +1,7 @@
 use std::{
     fs::{self, File, OpenOptions},
     io::{self, Write},
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
 };
 
 use percent_encoding::{NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode};
@@ -18,13 +18,88 @@ pub fn markdown(path: &Path) -> bool {
         .is_some_and(|extension| extension.eq_ignore_ascii_case("md"))
 }
 
+pub fn resolve_wikilink(document: &Path, encoded_target: &str) -> io::Result<PathBuf> {
+    let target = percent_decode_str(encoded_target)
+        .decode_utf8()
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
+    let relative = Path::new(target.trim());
+    if relative.as_os_str().is_empty() || relative.is_absolute() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "마크다운 링크 경로가 올바르지 않습니다.",
+        ));
+    }
+
+    for component in relative.components() {
+        let Component::Normal(name) = component else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "마크다운 링크는 현재 문서 폴더 안의 경로만 사용할 수 있습니다.",
+            ));
+        };
+        let name = name.to_str().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "마크다운 파일 이름이 올바르지 않습니다.",
+            )
+        })?;
+        validate_name(name).map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
+    }
+
+    let mut relative = relative.to_path_buf();
+    if relative.extension().is_none() {
+        relative.set_extension("md");
+    }
+    if !markdown(&relative) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "위키 링크는 .md 마크다운 문서만 열 수 있습니다.",
+        ));
+    }
+
+    let parent = document.parent().ok_or_else(|| {
+        io::Error::new(io::ErrorKind::InvalidInput, "문서의 상위 폴더가 없습니다.")
+    })?;
+    let path = parent.join(&relative);
+    let mut current = parent.to_path_buf();
+    for component in relative.components() {
+        let Component::Normal(name) = component else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "마크다운 링크 경로가 올바르지 않습니다.",
+            ));
+        };
+        current.push(name);
+        let metadata = fs::symlink_metadata(&current)?;
+        if metadata.file_type().is_symlink() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "심볼릭 링크를 통한 마크다운 열기는 지원하지 않습니다.",
+            ));
+        }
+        let is_last = current == path;
+        if (is_last && !metadata.file_type().is_file())
+            || (!is_last && !metadata.file_type().is_dir())
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "위키 링크 대상은 마크다운 파일이 아닙니다.",
+            ));
+        }
+    }
+    Ok(path)
+}
+
 pub fn entries(directory: &Path) -> io::Result<Vec<Entry>> {
     let mut result = Vec::new();
     for entry in fs::read_dir(directory)? {
         let entry = entry?;
         let kind = entry.file_type()?;
         let path = entry.path();
-        if kind.is_dir() || (kind.is_file() && markdown(&path)) {
+        let is_attachment = directory
+            .file_name()
+            .is_some_and(|name| name == "attachments");
+        if kind.is_dir() || (kind.is_file() && (markdown(&path) || is_attachment)) {
             result.push(Entry {
                 path,
                 directory: kind.is_dir(),
@@ -143,7 +218,7 @@ pub fn remove(path: &Path, directory: bool) -> io::Result<()> {
     }
 }
 
-fn regular_file(path: &Path) -> io::Result<File> {
+pub fn open_regular_file(path: &Path) -> io::Result<File> {
     if !fs::symlink_metadata(path)?.file_type().is_file() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -189,11 +264,15 @@ pub fn attachment_path(document: &Path, destination: &str) -> io::Result<PathBuf
 }
 
 pub fn read_attachment(document: &Path, destination: &str) -> io::Result<File> {
-    regular_file(&attachment_path(document, destination)?)
+    open_regular_file(&attachment_path(document, destination)?)
 }
 
 pub fn attachment_for_viewing(document: &Path, destination: &str) -> io::Result<PathBuf> {
     let path = attachment_path(document, destination)?;
+    attachment_file_for_viewing(&path)
+}
+
+pub fn attachment_file_for_viewing(path: &Path) -> io::Result<PathBuf> {
     let supported = path
         .extension()
         .and_then(|extension| extension.to_str())
@@ -212,8 +291,8 @@ pub fn attachment_for_viewing(document: &Path, destination: &str) -> io::Result<
             "지원하지 않는 형식입니다. 실행 파일은 열 수 없으며, 필요한 경우 다른 이름으로 저장해 주세요.",
         ));
     }
-    regular_file(&path)?;
-    Ok(path)
+    open_regular_file(path)?;
+    Ok(path.to_path_buf())
 }
 
 pub fn is_preview_image(path: &Path) -> bool {
@@ -237,7 +316,7 @@ pub fn copy_attachment(document: &Path, source: &Path) -> io::Result<String> {
             )
         })?;
     validate_name(name).map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
-    let mut input = regular_file(source)?;
+    let mut input = open_regular_file(source)?;
     let directory = attachment_directory(document, true)?;
     let mut temporary = tempfile::NamedTempFile::new_in(&directory)?;
     io::copy(&mut input, &mut temporary)?;
@@ -351,6 +430,41 @@ mod tests {
         assert_eq!(result.len(), 2);
         assert!(result[0].directory);
         assert_eq!(result[1].path.file_name().unwrap(), "a.MD");
+    }
+
+    #[test]
+    fn lists_all_files_inside_attachment_folders() {
+        let dir = tempfile::tempdir().unwrap();
+        let attachments = dir.path().join("attachments");
+        fs::create_dir(&attachments).unwrap();
+        fs::write(attachments.join("image.png"), b"image").unwrap();
+        fs::write(attachments.join("document.pdf"), b"pdf").unwrap();
+        fs::write(dir.path().join("hidden.txt"), b"text").unwrap();
+
+        let result = entries(&attachments).unwrap();
+        assert_eq!(result.len(), 2);
+        assert_eq!(
+            result
+                .iter()
+                .map(|entry| entry.path.file_name().unwrap().to_string_lossy())
+                .collect::<Vec<_>>(),
+            ["document.pdf", "image.png"]
+        );
+        assert_eq!(entries(dir.path()).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn resolves_wikilinks_relative_to_the_current_document() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("notes");
+        fs::create_dir(&folder).unwrap();
+        let document = folder.join("current.md");
+        let target = folder.join("Page One.md");
+        fs::write(&target, "# Page One").unwrap();
+
+        assert_eq!(resolve_wikilink(&document, "Page%20One").unwrap(), target);
+        assert!(resolve_wikilink(&document, "%2E%2E%2Foutside").is_err());
+        assert!(resolve_wikilink(&document, "missing").is_err());
     }
 
     #[test]

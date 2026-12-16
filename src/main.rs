@@ -11,7 +11,10 @@ use std::{
 
 use iced::{
     Alignment, Color, Element, Font, Length, Subscription, Task, Theme, color, keyboard,
-    widget::{button, column, container, row, scrollable, space, text, text_input, tooltip},
+    widget::{
+        button, column, container, image as iced_image, row, scrollable, space, text, text_input,
+        tooltip,
+    },
 };
 use iced_aw::{menu, menu_bar};
 use iced_fonts::codicon;
@@ -63,6 +66,7 @@ enum Message {
     SelectTab(PathBuf),
     CloseTab(PathBuf),
     ToggleSidebar,
+    ToggleSourceView,
     SelectRoot,
     ToggleFolder(PathBuf),
     NewFile,
@@ -94,6 +98,7 @@ struct App {
     dialog: Option<Dialog>,
     status: String,
     sidebar_visible: bool,
+    image_preview: Option<(PathBuf, Result<iced::widget::image::Handle, String>)>,
 }
 
 struct Document {
@@ -130,6 +135,7 @@ impl Default for App {
             dialog: None,
             status: "폴더를 열어 마크다운 문서를 편집하세요.".into(),
             sidebar_visible: true,
+            image_preview: None,
         }
     }
 }
@@ -252,12 +258,34 @@ impl App {
         if let Some(index) = self.tabs.iter().position(|doc| doc.path == path) {
             self.active = Some(index);
             self.selected = Some(path.to_path_buf());
+            self.image_preview = None;
         } else {
             self.status = format!("열린 문서를 찾을 수 없습니다: {}", path.display());
         }
     }
 
     fn open_file(&mut self, path: PathBuf) {
+        if !files::markdown(&path) {
+            self.selected = Some(path.clone());
+            if files::is_preview_image(&path) {
+                let preview = inline_editor::load_image_preview(&path);
+                self.status = match &preview {
+                    Ok(_) => format!("이미지를 열었습니다: {}", path.display()),
+                    Err(error) => format!("이미지 미리보기 실패: {error}"),
+                };
+                self.image_preview = Some((path, preview));
+            } else {
+                self.image_preview = None;
+                self.status = match files::attachment_file_for_viewing(&path)
+                    .and_then(|file| open::that_detached(&file).map(|()| file))
+                {
+                    Ok(file) => format!("기본 앱에 열기를 요청했습니다: {}", file.display()),
+                    Err(error) => format!("첨부 파일 열기 실패: {error}"),
+                };
+            }
+            return;
+        }
+        self.image_preview = None;
         if self.tabs.iter().any(|doc| doc.path == path) {
             self.select_tab(&path);
             return;
@@ -308,6 +336,7 @@ impl App {
                             self.tree = tree;
                             self.tabs.clear();
                             self.active = None;
+                            self.image_preview = None;
                             self.status = format!("폴더를 열었습니다: {}", root.display());
                         }
                         Err(error) => self.status = format!("폴더 열기 실패: {error}"),
@@ -430,6 +459,12 @@ impl App {
             Message::SelectTab(path) => self.select_tab(&path),
             Message::CloseTab(path) => return self.request(Pending::CloseTab(path)),
             Message::ToggleSidebar => self.sidebar_visible = !self.sidebar_visible,
+            Message::ToggleSourceView => {
+                if let Some(index) = self.active {
+                    let source_view = !self.tabs[index].content.is_source_view();
+                    self.tabs[index].content.set_source_view(source_view);
+                }
+            }
             Message::SelectRoot => self.selected = self.root.clone(),
             Message::NewFile => {
                 if let Err(error) = self.parent_for_new() {
@@ -506,8 +541,23 @@ impl App {
                         .set_title("문서에 첨부할 파일 선택")
                         .pick_file()
                     {
+                        let attachments = self.tabs[index]
+                            .path
+                            .parent()
+                            .map(|parent| parent.join("attachments"));
                         match files::copy_attachment(&self.tabs[index].path, &source) {
                             Ok(markdown) => {
+                                if let (Some(mut directory), Some(root)) =
+                                    (attachments, self.root.clone())
+                                {
+                                    while directory.starts_with(&root) && directory != root {
+                                        self.expanded.insert(directory.clone());
+                                        let Some(parent) = directory.parent() else {
+                                            break;
+                                        };
+                                        directory = parent.to_path_buf();
+                                    }
+                                }
                                 match self.tabs[index].content.append_attachment(&markdown) {
                                     Ok(()) => self.refresh_after("첨부했습니다. 문서를 저장해 주세요. 첨부 파일은 변경을 버려도 남습니다.".into()),
                                     Err(error) => self.refresh_after(format!("{error} 복사한 첨부 파일은 attachments 폴더에 남아 있습니다.")),
@@ -537,6 +587,15 @@ impl App {
                 if let Some(index) = self.active
                     && self.tabs[index].path == path
                 {
+                    if let inline_editor::Message::OpenWikiLink(target) = &action {
+                        match files::resolve_wikilink(&path, target) {
+                            Ok(target) => self.open_file(target),
+                            Err(error) => {
+                                self.status = format!("위키 링크를 열지 못했습니다: {error}")
+                            }
+                        }
+                        return Task::none();
+                    }
                     if let inline_editor::Message::OpenAttachment(destination) = &action {
                         self.status = match files::attachment_for_viewing(&path, destination)
                             .and_then(|attachment| {
@@ -740,8 +799,10 @@ impl App {
                     } else {
                         codicon::folder().color(color!(0xdcb67a))
                     }
-                } else {
+                } else if files::markdown(&entry.path) {
                     codicon::markdown().color(color!(0x4fc1ff))
+                } else {
+                    codicon::file_media().color(color!(0xcccccc))
                 };
                 let message = if entry.directory {
                     Message::ToggleFolder(entry.path.clone())
@@ -881,6 +942,23 @@ impl App {
                     ))
                     .width(Length::Fill),
                 chrome_button("첨부", Message::Attach, false),
+                button(
+                    if self
+                        .active_document()
+                        .is_some_and(|doc| doc.content.is_source_view())
+                    {
+                        "미리보기"
+                    } else {
+                        "원문 보기"
+                    }
+                )
+                .on_press_maybe(
+                    self.active_document()
+                        .is_some()
+                        .then_some(Message::ToggleSourceView),
+                )
+                .padding([6, 8])
+                .style(|_, status| chrome_button_style(status, false)),
                 chrome_button("저장", Message::Save, false),
             ]
             .align_y(Alignment::Center),
@@ -889,17 +967,43 @@ impl App {
         .style(|_| container::background(color!(0x252526)));
 
         let breadcrumb = self
-            .active_document()
-            .map(|doc| {
-                self.root
-                    .as_ref()
-                    .and_then(|root| doc.path.strip_prefix(root).ok())
-                    .unwrap_or(&doc.path)
-                    .display()
-                    .to_string()
+            .image_preview
+            .as_ref()
+            .map(|(path, _)| path.display().to_string())
+            .or_else(|| {
+                self.active_document().map(|doc| {
+                    self.root
+                        .as_ref()
+                        .and_then(|root| doc.path.strip_prefix(root).ok())
+                        .unwrap_or(&doc.path)
+                        .display()
+                        .to_string()
+                })
             })
             .unwrap_or_else(|| "시작".into());
-        let editor: Element<'_, Message> = if let Some(doc) = self.active_document() {
+        let editor: Element<'_, Message> = if let Some((_, preview)) = &self.image_preview {
+            match preview {
+                Ok(handle) => container(
+                    iced_image(handle.clone())
+                        .width(Length::Fill)
+                        .height(Length::Fill),
+                )
+                .padding(16)
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .into(),
+                Err(error) => container(
+                    text(format!("이미지 미리보기에 실패했습니다: {error}"))
+                        .size(14)
+                        .color(color!(0xf48771)),
+                )
+                .center_x(Length::Fill)
+                .center_y(Length::Fill)
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .into(),
+            }
+        } else if let Some(doc) = self.active_document() {
             doc.content
                 .view()
                 .map(move |message| Message::Inline(doc.path.clone(), message))
@@ -957,6 +1061,12 @@ impl App {
                 editing
             ),
             format_button("URL", "링크", inline_editor::Format::Link, editing),
+            format_button(
+                "[[]]",
+                "위키 링크",
+                inline_editor::Format::WikiLink,
+                editing,
+            ),
             text(if editing {
                 ""
             } else {
@@ -1254,6 +1364,37 @@ mod tests {
     }
 
     #[test]
+    fn raw_source_view_toggles_without_changing_unsaved_markdown() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("note.md");
+        fs::write(&path, "original").unwrap();
+        let mut app = opened_app(dir.path(), &path);
+        edit_active(&mut app, "# edited\n\n");
+
+        let markdown = app.active_document().unwrap().content.markdown();
+        assert!(!app.active_document().unwrap().content.is_source_view());
+        let _ = app.update(Message::ToggleSourceView);
+        assert!(app.active_document().unwrap().content.is_source_view());
+        assert_eq!(app.active_document().unwrap().content.markdown(), markdown);
+
+        let _ = app.update(Message::Inline(
+            path.clone(),
+            inline_editor::Message::SourceEdit(iced::widget::text_editor::Action::Edit(
+                iced::widget::text_editor::Edit::Paste(std::sync::Arc::new("source ".into())),
+            )),
+        ));
+        let edited = format!("source {markdown}");
+        assert_eq!(app.active_document().unwrap().content.markdown(), edited);
+        assert!(app.active_document().unwrap().dirty());
+
+        let _ = app.update(Message::ToggleSourceView);
+        assert!(!app.active_document().unwrap().content.is_source_view());
+        assert_eq!(app.active_document().unwrap().content.markdown(), edited);
+        assert!(app.save());
+        assert_eq!(fs::read_to_string(path).unwrap(), edited);
+    }
+
+    #[test]
     fn switching_reuses_tabs_and_preserves_each_draft() {
         let dir = tempfile::tempdir().unwrap();
         let first = dir.path().join("first.md");
@@ -1490,6 +1631,46 @@ mod tests {
         assert!(app.status.starts_with("첨부 파일 열기 실패:"));
         assert_eq!(app.active_document().unwrap().content.markdown(), source);
         assert!(!app.active_document().unwrap().dirty());
+    }
+
+    #[test]
+    fn opening_attachment_image_displays_it_in_the_editor_area() {
+        let dir = tempfile::tempdir().unwrap();
+        let attachments = dir.path().join("attachments");
+        fs::create_dir(&attachments).unwrap();
+        let path = attachments.join("preview.png");
+        image::RgbaImage::from_pixel(2, 2, image::Rgba([255, 0, 0, 255]))
+            .save(&path)
+            .unwrap();
+        let document = dir.path().join("note.md");
+        fs::write(&document, "# note").unwrap();
+
+        let mut app = opened_app(dir.path(), &document);
+        app.open_file(path.clone());
+
+        let (shown_path, preview) = app.image_preview.as_ref().unwrap();
+        assert_eq!(shown_path, &path);
+        assert!(preview.is_ok());
+        assert_eq!(app.active_document().unwrap().path, document);
+        let _ = app.view();
+    }
+
+    #[test]
+    fn clicking_a_wikilink_opens_the_markdown_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let current = dir.path().join("current.md");
+        let target = dir.path().join("target.md");
+        fs::write(&current, "[[target]]").unwrap();
+        fs::write(&target, "# Target").unwrap();
+        let mut app = opened_app(dir.path(), &current);
+
+        let _ = app.update(Message::Inline(
+            current,
+            inline_editor::Message::OpenWikiLink("target".into()),
+        ));
+
+        assert_eq!(app.active_document().unwrap().path, target);
+        assert_eq!(app.tabs.len(), 2);
     }
 
     #[test]
