@@ -6,6 +6,7 @@ mod inline_editor;
 use std::{
     collections::HashSet,
     fs,
+    io::Write,
     path::{Path, PathBuf},
 };
 
@@ -18,6 +19,7 @@ use iced::{
 };
 use iced_aw::{menu, menu_bar};
 use iced_fonts::codicon;
+use pulldown_cmark::{Options, Parser, html};
 
 const ACTIVITY_BAR_WIDTH: f32 = 54.0;
 const SIDEBAR_MIN_WIDTH: f32 = 160.0;
@@ -75,6 +77,7 @@ enum Message {
     HoverEntry(Option<PathBuf>),
     ToggleSidebar,
     ToggleSourceView,
+    ToggleReadingMode,
     SelectRoot,
     ToggleFolder(PathBuf),
     NewFile,
@@ -83,12 +86,14 @@ enum Message {
     Delete,
     Refresh,
     Save,
+    Print,
     Attach,
     Format(inline_editor::Format),
     Inline(PathBuf, inline_editor::Message),
     RenameInputChanged(String),
     SubmitInlineRename,
     CancelInlineRename,
+    ClickAway,
     StartSidebarResize,
     SidebarPointerMoved(f32),
     EndSidebarResize,
@@ -117,6 +122,8 @@ struct App {
     inline_rename: Option<(PathBuf, String)>,
     sidebar_width: f32,
     sidebar_resizing: bool,
+    reading_mode: bool,
+    print_documents: Vec<tempfile::NamedTempFile>,
 }
 
 struct Document {
@@ -158,6 +165,8 @@ impl Default for App {
             inline_rename: None,
             sidebar_width: 260.0,
             sidebar_resizing: false,
+            reading_mode: false,
+            print_documents: Vec::new(),
         }
     }
 }
@@ -165,6 +174,14 @@ impl Default for App {
 impl App {
     fn active_document(&self) -> Option<&Document> {
         self.active.and_then(|index| self.tabs.get(index))
+    }
+
+    fn finish_document_editing(document: &mut Document) {
+        if document.content.is_source_view() {
+            document.content.set_source_view(false);
+        } else if document.content.is_editing() {
+            let _ = document.content.update(inline_editor::Message::Finish);
+        }
     }
 
     fn scan_tree(root: &Path, expanded: &HashSet<PathBuf>) -> std::io::Result<Vec<TreeEntry>> {
@@ -249,6 +266,54 @@ impl App {
                 false
             }
         }
+    }
+
+    fn print_active_document(&mut self) {
+        let Some((path, markdown)) = self
+            .active_document()
+            .map(|document| (document.path.clone(), document.content.markdown()))
+        else {
+            self.status = "인쇄할 문서를 먼저 열어 주세요.".into();
+            return;
+        };
+        let html = match printable_html(&markdown, &path) {
+            Ok(html) => html,
+            Err(error) => {
+                self.status = format!("인쇄 페이지를 만들지 못했습니다: {error}");
+                return;
+            }
+        };
+        let mut print_document = match tempfile::Builder::new()
+            .prefix("markdown-studio-print-")
+            .suffix(".html")
+            .tempfile()
+        {
+            Ok(file) => file,
+            Err(error) => {
+                self.status = format!("인쇄 임시 파일을 만들지 못했습니다: {error}");
+                return;
+            }
+        };
+        if let Err(error) = print_document.write_all(html.as_bytes()) {
+            self.status = format!("인쇄 페이지를 저장하지 못했습니다: {error}");
+            return;
+        }
+        if let Err(error) = open::that_detached(print_document.path()) {
+            self.status = format!("인쇄 페이지를 열지 못했습니다: {error}");
+            return;
+        }
+        self.print_documents.push(print_document);
+        self.status = "기본 브라우저에서 인쇄 대화상자를 열었습니다.".into();
+    }
+
+    fn finish_inline_rename(&mut self) -> Result<(), String> {
+        let Some((path, value)) = self.inline_rename.clone() else {
+            return Ok(());
+        };
+        self.selected = Some(path);
+        self.submit_input(InputKind::Rename, &value)?;
+        self.inline_rename = None;
+        Ok(())
     }
 
     fn request(&mut self, pending: Pending) -> Task<Message> {
@@ -462,15 +527,20 @@ impl App {
     fn update(&mut self, message: Message) -> Task<Message> {
         if self.inline_rename.is_some()
             && !matches!(
-                message,
+                &message,
                 Message::RenameInputChanged(_)
                     | Message::SubmitInlineRename
                     | Message::CancelInlineRename
                     | Message::Keyboard(_)
-                    | Message::Close
+                    | Message::HoverEntry(_)
+                    | Message::SidebarPointerMoved(_)
+                    | Message::EndSidebarResize
             )
         {
-            return Task::none();
+            if let Err(error) = self.finish_inline_rename() {
+                self.status = error;
+                return Task::none();
+            }
         }
         if self.dialog.is_some()
             && !matches!(
@@ -522,9 +592,23 @@ impl App {
             }
             Message::EndSidebarResize => self.sidebar_resizing = false,
             Message::ToggleSourceView => {
-                if let Some(index) = self.active {
+                if let Some(index) = self.active
+                    && !self.reading_mode
+                {
                     let source_view = !self.tabs[index].content.is_source_view();
                     self.tabs[index].content.set_source_view(source_view);
+                }
+            }
+            Message::ToggleReadingMode => {
+                if self.active.is_some() {
+                    if self.reading_mode {
+                        self.reading_mode = false;
+                    } else {
+                        for document in &mut self.tabs {
+                            Self::finish_document_editing(document);
+                        }
+                        self.reading_mode = true;
+                    }
                 }
             }
             Message::SelectRoot => self.selected = self.root.clone(),
@@ -596,8 +680,12 @@ impl App {
             Message::Save => {
                 self.save();
             }
+            Message::Print => self.print_active_document(),
             Message::Attach => {
                 if let Some(index) = self.active {
+                    if self.reading_mode {
+                        return Task::none();
+                    }
                     if !self.tabs[index].content.can_append_attachment() {
                         self.status = "문서 끝의 마크다운 블록이 닫히지 않아 첨부할 수 없습니다. 편집을 완료한 뒤 다시 시도해 주세요.".into();
                         return Task::none();
@@ -637,6 +725,9 @@ impl App {
             }
             Message::Format(format) => {
                 if let Some(index) = self.active {
+                    if self.reading_mode {
+                        return Task::none();
+                    }
                     let path = self.tabs[index].path.clone();
                     match self.tabs[index].content.format(format) {
                         Ok(task) => {
@@ -652,6 +743,17 @@ impl App {
                 if let Some(index) = self.active
                     && self.tabs[index].path == path
                 {
+                    if self.reading_mode
+                        && !matches!(
+                            &action,
+                            inline_editor::Message::OpenWikiLink(_)
+                                | inline_editor::Message::OpenAttachment(_)
+                                | inline_editor::Message::OpenUrl(_)
+                                | inline_editor::Message::SaveAttachment(_)
+                        )
+                    {
+                        return Task::none();
+                    }
                     if let inline_editor::Message::OpenWikiLink(target) = &action {
                         match files::resolve_wikilink(&path, target) {
                             Ok(target) => self.open_file(target),
@@ -659,6 +761,19 @@ impl App {
                                 self.status = format!("위키 링크를 열지 못했습니다: {error}")
                             }
                         }
+                        return Task::none();
+                    }
+                    if let inline_editor::Message::OpenUrl(target) = &action {
+                        if !self.reading_mode {
+                            return Task::none();
+                        }
+                        self.status = match parse_browser_url(target) {
+                            Ok(url) => match open::that_detached(url.as_str()) {
+                                Ok(()) => format!("브라우저에서 열기를 요청했습니다: {url}"),
+                                Err(error) => format!("URL 열기 실패: {error}"),
+                            },
+                            Err(error) => format!("URL 열기 실패: {error}"),
+                        };
                         return Task::none();
                     }
                     if let inline_editor::Message::OpenAttachment(destination) = &action {
@@ -718,15 +833,12 @@ impl App {
                 }
             }
             Message::SubmitInlineRename => {
-                if let Some((path, value)) = self.inline_rename.clone() {
-                    self.selected = Some(path);
-                    match self.submit_input(InputKind::Rename, &value) {
-                        Ok(()) => self.inline_rename = None,
-                        Err(error) => self.status = error,
-                    }
+                if let Err(error) = self.finish_inline_rename() {
+                    self.status = error;
                 }
             }
             Message::CancelInlineRename => self.inline_rename = None,
+            Message::ClickAway => {}
             Message::SubmitInput => {
                 if let Some(Dialog::Input { kind, value }) = self.dialog.clone() {
                     match self.submit_input(kind, &value) {
@@ -774,6 +886,15 @@ impl App {
                     }
                     return Task::none();
                 }
+                if matches!(
+                    key.as_ref(),
+                    keyboard::Key::Named(keyboard::key::Named::Escape)
+                ) && let Some(index) = self.active
+                    && self.tabs[index].content.is_editing()
+                {
+                    let path = self.tabs[index].path.clone();
+                    return self.update(Message::Inline(path, inline_editor::Message::Finish));
+                }
                 if modifiers.command() {
                     match key.as_ref() {
                         keyboard::Key::Character("s" | "S") => {
@@ -781,6 +902,9 @@ impl App {
                         }
                         keyboard::Key::Character("n" | "N") => {
                             return self.update(Message::NewFile);
+                        }
+                        keyboard::Key::Character("p" | "P") => {
+                            return self.update(Message::Print);
                         }
                         _ => {}
                     }
@@ -810,6 +934,7 @@ impl App {
             (menu_button("새 마크다운 파일  Ctrl+N", Message::NewFile)),
             (menu_button("이미지 또는 파일 첨부", Message::Attach)),
             (menu_button("저장  Ctrl+S", Message::Save)),
+            (menu_button("인쇄  Ctrl+P", Message::Print)),
             (menu_button("종료", Message::Close))
         )
         .width(240.0);
@@ -1057,6 +1182,53 @@ impl App {
                     .style(|_| container::background(color!(0x1e1e1e))),
             );
         }
+        let reading_mode = self.reading_mode;
+        let mut controls = row![].align_y(Alignment::Center);
+        if !reading_mode {
+            controls = controls.push(icon_button(codicon::link(), "첨부", Message::Attach, false));
+            let source_view = self
+                .active_document()
+                .is_some_and(|doc| doc.content.is_source_view());
+            controls = controls.push(icon_button_maybe(
+                if source_view {
+                    codicon::preview()
+                } else {
+                    codicon::markdown()
+                },
+                if source_view {
+                    "미리보기"
+                } else {
+                    "원문 보기"
+                },
+                self.active_document()
+                    .is_some()
+                    .then_some(Message::ToggleSourceView),
+                source_view,
+            ));
+        }
+        controls = controls.push(icon_button_maybe(
+            if reading_mode {
+                codicon::edit()
+            } else {
+                codicon::eye()
+            },
+            if reading_mode {
+                "편집 모드"
+            } else {
+                "읽기 모드"
+            },
+            self.active_document()
+                .is_some()
+                .then_some(Message::ToggleReadingMode),
+            reading_mode,
+        ));
+        controls = controls.push(icon_button(
+            codicon::file_pdf(),
+            "인쇄",
+            Message::Print,
+            false,
+        ));
+        controls = controls.push(icon_button(codicon::save(), "저장", Message::Save, false));
         let tab_bar = container(
             row![
                 scrollable(tabs)
@@ -1064,25 +1236,7 @@ impl App {
                         scrollable::Scrollbar::default(),
                     ))
                     .width(Length::Fill),
-                chrome_button("첨부", Message::Attach, false),
-                button(
-                    if self
-                        .active_document()
-                        .is_some_and(|doc| doc.content.is_source_view())
-                    {
-                        "미리보기"
-                    } else {
-                        "원문 보기"
-                    }
-                )
-                .on_press_maybe(
-                    self.active_document()
-                        .is_some()
-                        .then_some(Message::ToggleSourceView),
-                )
-                .padding([6, 8])
-                .style(|_, status| chrome_button_style(status, false)),
-                chrome_button("저장", Message::Save, false),
+                controls,
             ]
             .align_y(Alignment::Center),
         )
@@ -1128,7 +1282,7 @@ impl App {
             }
         } else if let Some(doc) = self.active_document() {
             doc.content
-                .view()
+                .view(reading_mode)
                 .map(move |message| Message::Inline(doc.path.clone(), message))
         } else {
             container(
@@ -1200,22 +1354,26 @@ impl App {
         ]
         .spacing(2)
         .align_y(Alignment::Center);
-        let mut main = column![
-            tab_bar,
-            container(
-                scrollable(formatting)
-                    .direction(scrollable::Direction::Horizontal(
-                        scrollable::Scrollbar::default()
-                    ))
-                    .width(Length::Fill)
-            )
-            .padding([3, 10])
-            .width(Length::Fill)
-            .style(|_| container::background(color!(0x252526))),
+        let mut main = column![tab_bar];
+        if !reading_mode {
+            main = main.push(
+                container(
+                    scrollable(formatting)
+                        .direction(scrollable::Direction::Horizontal(
+                            scrollable::Scrollbar::default(),
+                        ))
+                        .width(Length::Fill),
+                )
+                .padding([3, 10])
+                .width(Length::Fill)
+                .style(|_| container::background(color!(0x252526))),
+            );
+        }
+        main = main.push(
             container(text(breadcrumb).size(12).color(color!(0xaaaaaa)))
                 .padding([7, 16])
                 .width(Length::Fill),
-        ];
+        );
         if let Some(dialog) = &self.dialog {
             main = main.push(self.dialog_view(dialog));
         }
@@ -1262,8 +1420,8 @@ impl App {
             ..container::Style::default()
         });
 
-        column![title_bar, workspace, status_bar,]
-            .height(Length::Fill)
+        mouse_area(column![title_bar, workspace, status_bar,].height(Length::Fill))
+            .on_press(Message::ClickAway)
             .into()
     }
 
@@ -1325,6 +1483,52 @@ impl App {
     }
 }
 
+fn parse_browser_url(target: &str) -> Result<url::Url, String> {
+    let url = url::Url::parse(target).map_err(|error| error.to_string())?;
+    if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none() {
+        return Err("http 또는 https URL만 브라우저에서 열 수 있습니다.".into());
+    }
+    Ok(url)
+}
+
+fn printable_html(markdown: &str, document_path: &Path) -> Result<String, String> {
+    let parent = document_path
+        .parent()
+        .ok_or("문서 폴더를 확인할 수 없습니다.")?;
+    let base_url = url::Url::from_directory_path(parent)
+        .map_err(|()| "문서 폴더 경로를 인쇄 페이지에 사용할 수 없습니다.")?;
+    let base_url = base_url
+        .as_str()
+        .replace('&', "&amp;")
+        .replace('"', "&quot;");
+    let options =
+        Options::ENABLE_TABLES | Options::ENABLE_TASKLISTS | Options::ENABLE_STRIKETHROUGH;
+    let mut rendered = String::new();
+    html::push_html(&mut rendered, Parser::new_ext(markdown, options));
+    let rendered = ammonia::clean(&rendered);
+    Ok(format!(
+        r#"<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<base href="{base_url}">
+<title>Markdown 인쇄</title>
+<style>
+body {{ color: #222; font: 16px/1.6 sans-serif; margin: 32px auto; max-width: 860px; padding: 0 24px; }}
+img {{ height: auto; max-width: 100%; }}
+pre {{ overflow-wrap: anywhere; white-space: pre-wrap; }}
+table {{ border-collapse: collapse; }}
+th, td {{ border: 1px solid #888; padding: 4px 8px; }}
+@media print {{ body {{ margin: 0; max-width: none; padding: 0; }} }}
+</style>
+<script>window.addEventListener("load", () => window.print());</script>
+</head>
+<body>{rendered}</body>
+</html>"#
+    ))
+}
+
 fn sidebar_resize_event(
     event: iced::event::Event,
     _status: iced::event::Status,
@@ -1382,9 +1586,18 @@ fn icon_button(
     message: Message,
     selected: bool,
 ) -> Element<'static, Message> {
+    icon_button_maybe(icon, label, Some(message), selected)
+}
+
+fn icon_button_maybe(
+    icon: iced::widget::Text<'static>,
+    label: &'static str,
+    message: Option<Message>,
+    selected: bool,
+) -> Element<'static, Message> {
     tooltip(
         button(icon.size(16))
-            .on_press(message)
+            .on_press_maybe(message)
             .padding(9)
             .style(move |_, status| chrome_button_style(status, selected)),
         text(label).size(12),
@@ -1511,6 +1724,31 @@ mod tests {
     }
 
     #[test]
+    fn escape_finishes_inline_editing_without_discarding_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("note.md");
+        fs::write(&path, "original").unwrap();
+        let mut app = opened_app(dir.path(), &path);
+        edit_active(&mut app, "edited ");
+
+        let escape = keyboard::Event::KeyPressed {
+            key: keyboard::Key::Named(keyboard::key::Named::Escape),
+            modified_key: keyboard::Key::Named(keyboard::key::Named::Escape),
+            physical_key: keyboard::key::Physical::Code(keyboard::key::Code::Escape),
+            location: keyboard::Location::Standard,
+            modifiers: keyboard::Modifiers::default(),
+            text: None,
+            repeat: false,
+        };
+        let _ = app.update(Message::Keyboard(escape));
+
+        let document = app.active_document().unwrap();
+        assert!(!document.content.is_editing());
+        assert_eq!(document.content.markdown(), "edited original");
+        assert!(document.dirty());
+    }
+
+    #[test]
     fn raw_source_view_toggles_without_changing_unsaved_markdown() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("note.md");
@@ -1539,6 +1777,129 @@ mod tests {
         assert_eq!(app.active_document().unwrap().content.markdown(), edited);
         assert!(app.save());
         assert_eq!(fs::read_to_string(path).unwrap(), edited);
+    }
+
+    #[test]
+    fn reading_mode_commits_inline_edits_and_blocks_further_editing() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("note.md");
+        fs::write(&path, "original").unwrap();
+        let mut app = opened_app(dir.path(), &path);
+        edit_active(&mut app, " edited");
+
+        let _ = app.update(Message::ToggleReadingMode);
+        let document = app.active_document().unwrap();
+        assert!(app.reading_mode);
+        assert!(!document.content.is_editing());
+        assert_eq!(document.content.markdown(), " editedoriginal");
+        assert!(document.dirty());
+
+        let _ = app.update(Message::Inline(
+            path.clone(),
+            inline_editor::Message::Select(0),
+        ));
+        let _ = app.update(Message::Format(inline_editor::Format::Bold));
+        let document = app.active_document().unwrap();
+        assert!(!document.content.is_editing());
+        assert_eq!(document.content.markdown(), " editedoriginal");
+
+        let _ = app.update(Message::ToggleReadingMode);
+        let _ = app.update(Message::Inline(path, inline_editor::Message::Select(0)));
+        assert!(!app.reading_mode);
+        assert!(app.active_document().unwrap().content.is_editing());
+    }
+
+    #[test]
+    fn reading_mode_persists_across_page_and_tab_navigation() {
+        let dir = tempfile::tempdir().unwrap();
+        let current = dir.path().join("current.md");
+        let next = dir.path().join("next.md");
+        let other = dir.path().join("other.md");
+        fs::write(&current, "See [[next]].").unwrap();
+        fs::write(&next, "Next page").unwrap();
+        fs::write(&other, "Other page").unwrap();
+        let mut app = opened_app(dir.path(), &current);
+        app.open_file(other.clone());
+        edit_active(&mut app, " draft");
+        let _ = app.update(Message::SelectTab(current.clone()));
+        let _ = app.update(Message::ToggleReadingMode);
+        assert!(app.reading_mode);
+
+        let _ = app.update(Message::Inline(
+            current.clone(),
+            inline_editor::Message::OpenWikiLink("next".into()),
+        ));
+        assert_eq!(app.active_document().unwrap().path, next);
+        assert!(app.reading_mode);
+
+        let _ = app.update(Message::SelectTab(other));
+        let document = app.active_document().unwrap();
+        assert!(app.reading_mode);
+        assert!(!document.content.is_editing());
+        assert_eq!(document.content.markdown(), " draftOther page");
+        assert!(document.dirty());
+    }
+
+    #[test]
+    fn entering_reading_mode_finishes_raw_source_editing() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("note.md");
+        fs::write(&path, "original").unwrap();
+        let mut app = opened_app(dir.path(), &path);
+        let _ = app.update(Message::ToggleSourceView);
+        let _ = app.update(Message::Inline(
+            path.clone(),
+            inline_editor::Message::SourceEdit(iced::widget::text_editor::Action::Edit(
+                iced::widget::text_editor::Edit::Paste(std::sync::Arc::new("edited ".into())),
+            )),
+        ));
+
+        let _ = app.update(Message::ToggleReadingMode);
+
+        let document = app.active_document().unwrap();
+        assert!(app.reading_mode);
+        assert!(!document.content.is_source_view());
+        assert_eq!(document.content.markdown(), "edited original");
+    }
+
+    #[test]
+    fn browser_links_only_accept_http_and_https_urls() {
+        assert_eq!(
+            parse_browser_url("https://example.com/path")
+                .unwrap()
+                .scheme(),
+            "https"
+        );
+        assert_eq!(
+            parse_browser_url("http://example.com").unwrap().scheme(),
+            "http"
+        );
+        for target in [
+            "javascript:alert(1)",
+            "file:///etc/passwd",
+            "mailto:user@example.com",
+            "https://?missing-host",
+        ] {
+            assert!(parse_browser_url(target).is_err(), "{target}");
+        }
+    }
+
+    #[test]
+    fn printable_html_renders_markdown_and_sanitizes_raw_html() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("note.md");
+        let html = printable_html(
+            "# Title\n\n<script>alert(1)</script>\n\n![image](attachments/image.png)",
+            &path,
+        )
+        .unwrap();
+
+        assert!(html.contains("<h1>Title</h1>"));
+        assert!(html.contains("window.print()"));
+        assert!(html.contains("<base href=\"file://"));
+        assert!(html.contains("attachments/image.png"));
+        assert!(!html.contains("<script>alert"));
+        assert!(!html.contains("onerror="));
     }
 
     #[test]
@@ -1786,6 +2147,26 @@ mod tests {
         assert!(!file.exists());
         assert!(app.inline_rename.is_none());
         assert_eq!(app.selected.as_ref(), Some(&renamed));
+    }
+
+    #[test]
+    fn clicking_away_commits_inline_rename() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("note.md");
+        let renamed = dir.path().join("renamed.md");
+        fs::write(&file, "").unwrap();
+        let mut app = App {
+            root: Some(dir.path().to_path_buf()),
+            ..App::default()
+        };
+        app.refresh().unwrap();
+        let _ = app.update(Message::RenameEntry(file.clone()));
+        let _ = app.update(Message::RenameInputChanged("renamed.md".into()));
+        let _ = app.update(Message::ClickAway);
+
+        assert!(renamed.exists());
+        assert!(!file.exists());
+        assert!(app.inline_rename.is_none());
     }
 
     #[test]

@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+ammonia = "4"
 iced = { version = "0.14", features = ["markdown", "image-without-codecs"] }
 iced_aw = { version = "0.14.1", default-features = false, features = ["menu"] }
 iced_fonts = { version = "0.3", features = ["codicon"] }
@@ -13,6 +14,7 @@ percent-encoding = "2"
 pulldown-cmark = "0.12"
 rfd = "0.16"
 tempfile = "3"
+url = "2"
 
 [build-dependencies]
 winresource = "0.1"

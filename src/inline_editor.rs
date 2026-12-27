@@ -7,8 +7,8 @@ use std::{
 use iced::{
     Alignment, Element, Font, Length, Task, Theme, color,
     widget::{
-        button, column, container, image, markdown, mouse_area, row, scrollable, text, text_editor,
-        tooltip,
+        button, column, container, image, markdown, mouse_area, row, scrollable, space, text,
+        text_editor, tooltip,
     },
 };
 use iced_fonts::codicon;
@@ -25,6 +25,7 @@ pub enum Message {
     Finish,
     SaveAttachment(String),
     OpenAttachment(String),
+    OpenUrl(String),
     OpenWikiLink(String),
 }
 
@@ -660,13 +661,16 @@ impl InlineEditor {
                 self.active = Some(selected);
                 return iced::widget::operation::focus("inline-markdown-editor");
             }
-            Message::SaveAttachment(_) | Message::OpenAttachment(_) | Message::OpenWikiLink(_) => {}
+            Message::SaveAttachment(_)
+            | Message::OpenAttachment(_)
+            | Message::OpenUrl(_)
+            | Message::OpenWikiLink(_) => {}
         }
         Task::none()
     }
 
-    pub fn view(&self) -> Element<'_, Message> {
-        if let Some(source) = &self.source_content {
+    pub fn view(&self, reading_mode: bool) -> Element<'_, Message> {
+        if !reading_mode && let Some(source) = &self.source_content {
             return container(
                 text_editor(source)
                     .id("markdown-source-editor")
@@ -682,9 +686,9 @@ impl InlineEditor {
             .into();
         }
 
-        let mut document = column![].spacing(6).padding([16, 24]).width(Length::Fill);
+        let mut document = column![].spacing(8).padding([32, 40]).width(Length::Fill);
         for (index, block) in self.blocks.iter().enumerate() {
-            if self.active == Some(index) {
+            if self.active == Some(index) && !reading_mode {
                 let height = (self.content.line_count().clamp(2, 20) as f32 * 25.0) + 32.0;
                 let editor = text_editor(&self.content)
                     .id("inline-markdown-editor")
@@ -692,18 +696,27 @@ impl InlineEditor {
                     .placeholder("마크다운을 입력하세요")
                     .font(Font::with_name("Malgun Gothic"))
                     .size(16)
-                    .padding(12)
+                    .padding(8)
                     .height(height);
+                let finish = tooltip(
+                    button(text("완료 · Esc").size(12))
+                        .on_press(Message::Finish)
+                        .padding([4, 8])
+                        .style(|_, status| crate::chrome_button_style(status, false)),
+                    text("라이브 프리뷰로 돌아가기").size(12),
+                    tooltip::Position::Bottom,
+                )
+                .gap(4)
+                .style(container::rounded_box);
                 document = document.push(
                     column![
-                        row![
-                            text("선택한 블록의 마크다운 원문").size(13),
-                            button("편집 완료").on_press(Message::Finish)
-                        ]
-                        .spacing(12),
-                        editor
+                        row![space::horizontal(), finish],
+                        container(editor)
+                            .width(Length::Fill)
+                            .padding(4)
+                            .style(|_| container::background(color!(0x252526)))
                     ]
-                    .spacing(6),
+                    .spacing(2),
                 );
             } else {
                 if let Some(attachment) = &block.attachment {
@@ -731,35 +744,38 @@ impl InlineEditor {
                             }
                         }
                     }
-                    preview = preview.push(
-                        row![
-                            container(
-                                tooltip(
-                                    button(
-                                        text(&attachment.label).size(14).color(color!(0x4fc1ff)),
-                                    )
+                    let mut actions = row![
+                        container(
+                            tooltip(
+                                button(text(&attachment.label).size(14).color(color!(0x4fc1ff)),)
                                     .padding([4, 0])
                                     .style(button::text)
-                                    .on_press(
-                                        Message::OpenAttachment(attachment.destination.clone())
-                                    ),
-                                    text("기본 앱에서 열기").size(12),
-                                    tooltip::Position::Bottom,
-                                )
-                                .gap(4)
-                                .style(container::rounded_box)
+                                    .on_press(Message::OpenAttachment(
+                                        attachment.destination.clone()
+                                    )),
+                                text("기본 앱에서 열기").size(12),
+                                tooltip::Position::Bottom,
                             )
-                            .width(Length::Fill),
-                            attachment_button(
-                                codicon::save_as(),
-                                "다른 이름으로 저장",
-                                Message::SaveAttachment(attachment.destination.clone()),
-                            ),
-                            attachment_button(codicon::edit(), "원문 편집", Message::Select(index))
-                        ]
-                        .spacing(4)
-                        .align_y(Alignment::Center),
-                    );
+                            .gap(4)
+                            .style(container::rounded_box)
+                        )
+                        .width(Length::Fill),
+                        attachment_button(
+                            codicon::save_as(),
+                            "다른 이름으로 저장",
+                            Message::SaveAttachment(attachment.destination.clone()),
+                        ),
+                    ]
+                    .spacing(4)
+                    .align_y(Alignment::Center);
+                    if !reading_mode {
+                        actions = actions.push(attachment_button(
+                            codicon::edit(),
+                            "원문 편집",
+                            Message::Select(index),
+                        ));
+                    }
+                    preview = preview.push(actions);
                     document =
                         document.push(container(preview).width(Length::Fill).padding([8, 12]));
                     continue;
@@ -775,15 +791,27 @@ impl InlineEditor {
                     markdown::view(&block.rendered, Theme::Dark).map(move |url| {
                         url.strip_prefix("cozywiki:")
                             .map(|target| Message::OpenWikiLink(target.to_owned()))
-                            .unwrap_or(Message::Select(index))
+                            .unwrap_or_else(|| {
+                                if reading_mode {
+                                    Message::OpenUrl(url)
+                                } else {
+                                    Message::Select(index)
+                                }
+                            })
                     })
                 };
-                document = document.push(
-                    mouse_area(container(rendered).width(Length::Fill).padding([8, 12]))
-                        .on_press(Message::Select(index)),
-                );
+                let rendered = container(rendered).width(Length::Fill).padding([8, 12]);
+                document = if reading_mode {
+                    document.push(rendered)
+                } else {
+                    document.push(mouse_area(rendered).on_press(Message::Select(index)))
+                };
             }
         }
+        let document = container(document)
+            .width(Length::Fill)
+            .max_width(900)
+            .center_x(Length::Fill);
         scrollable(document).height(Length::Fill).into()
     }
 }
