@@ -47,8 +47,17 @@ pub fn resolve_wikilink(document: &Path, encoded_target: &str) -> io::Result<Pat
     }
 
     let mut relative = relative.to_path_buf();
-    if relative.extension().is_none() {
-        relative.set_extension("md");
+    if !markdown(&relative) {
+        let name = relative
+            .file_name()
+            .and_then(|name| name.to_str())
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "마크다운 파일 이름이 올바르지 않습니다.",
+                )
+            })?;
+        relative.set_file_name(format!("{name}.md"));
     }
     if !markdown(&relative) {
         return Err(io::Error::new(
@@ -88,6 +97,85 @@ pub fn resolve_wikilink(document: &Path, encoded_target: &str) -> io::Result<Pat
         }
     }
     Ok(path)
+}
+
+pub fn find_wikilink_matches(
+    document: &Path,
+    root: &Path,
+    encoded_target: &str,
+) -> io::Result<Vec<PathBuf>> {
+    let target = percent_decode_str(encoded_target)
+        .decode_utf8()
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
+    let relative = Path::new(target.trim());
+    if relative.as_os_str().is_empty() || relative.is_absolute() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "마크다운 링크 경로가 올바르지 않습니다.",
+        ));
+    }
+
+    let components = relative.components().collect::<Vec<_>>();
+    for component in &components {
+        let Component::Normal(name) = component else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "마크다운 링크는 작업 폴더 안의 경로만 사용할 수 있습니다.",
+            ));
+        };
+        let name = name.to_str().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "마크다운 파일 이름이 올바르지 않습니다.",
+            )
+        })?;
+        validate_name(name).map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
+    }
+
+    if components.len() != 1 {
+        return resolve_wikilink(document, encoded_target).map(|path| vec![path]);
+    }
+
+    let name = components[0].as_os_str().to_str().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "마크다운 파일 이름이 올바르지 않습니다.",
+        )
+    })?;
+    let name_path = Path::new(name);
+    let expected_stem = if markdown(name_path) {
+        name_path
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+            .unwrap_or(name)
+    } else {
+        name
+    };
+
+    fn visit(directory: &Path, expected_stem: &str, result: &mut Vec<PathBuf>) -> io::Result<()> {
+        for entry in fs::read_dir(directory)? {
+            let entry = entry?;
+            let kind = entry.file_type()?;
+            let path = entry.path();
+            if kind.is_dir() {
+                visit(&path, expected_stem, result)?;
+            } else if kind.is_file()
+                && markdown(&path)
+                && path
+                    .file_stem()
+                    .and_then(|stem| stem.to_str())
+                    .is_some_and(|stem| stem.eq_ignore_ascii_case(expected_stem))
+            {
+                result.push(path);
+            }
+        }
+        Ok(())
+    }
+
+    let mut matches = Vec::new();
+    visit(root, expected_stem, &mut matches)?;
+    matches.sort();
+    Ok(matches)
 }
 
 pub fn entries(directory: &Path) -> io::Result<Vec<Entry>> {
@@ -465,6 +553,50 @@ mod tests {
         assert_eq!(resolve_wikilink(&document, "Page%20One").unwrap(), target);
         assert!(resolve_wikilink(&document, "%2E%2E%2Foutside").is_err());
         assert!(resolve_wikilink(&document, "missing").is_err());
+
+        let dotted_target = folder.join("01. 메모.md");
+        fs::write(&dotted_target, "# 메모").unwrap();
+        assert_eq!(
+            resolve_wikilink(&document, "01.%20메모").unwrap(),
+            dotted_target
+        );
+    }
+
+    #[test]
+    fn searches_bare_wikilinks_across_nested_folders() {
+        let dir = tempfile::tempdir().unwrap();
+        let document = dir.path().join("current.md");
+        let first = dir.path().join("first");
+        let second = dir.path().join("second");
+        fs::create_dir(&first).unwrap();
+        fs::create_dir(&second).unwrap();
+        let first_match = first.join("Page One.md");
+        let second_match = second.join("Page One.md");
+        let unique_match = second.join("Unique.md");
+        let dotted_match = second.join("01. 메모.md");
+        fs::write(&first_match, "").unwrap();
+        fs::write(&second_match, "").unwrap();
+        fs::write(&unique_match, "").unwrap();
+        fs::write(&dotted_match, "").unwrap();
+        fs::write(second.join("Page One.txt"), "").unwrap();
+
+        assert_eq!(
+            find_wikilink_matches(&document, dir.path(), "Page%20One").unwrap(),
+            [first_match.clone(), second_match]
+        );
+        assert_eq!(
+            find_wikilink_matches(&document, dir.path(), "Unique.md").unwrap(),
+            [unique_match]
+        );
+        assert_eq!(
+            find_wikilink_matches(&document, dir.path(), "01.%20메모").unwrap(),
+            [dotted_match]
+        );
+        assert_eq!(
+            find_wikilink_matches(&document, dir.path(), "first%2FPage%20One").unwrap(),
+            [first_match]
+        );
+        assert!(find_wikilink_matches(&document, dir.path(), "%2E%2E%2Foutside").is_err());
     }
 
     #[test]

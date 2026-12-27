@@ -2,8 +2,10 @@ use std::{
     fs::File,
     io::BufReader,
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
+use iced::widget::markdown::Catalog as _;
 use iced::{
     Alignment, Element, Font, Length, Task, Theme, color,
     widget::{
@@ -11,11 +13,12 @@ use iced::{
         text_editor, tooltip,
     },
 };
+use iced_aw::ContextMenu;
 use iced_fonts::codicon;
 use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
 use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
 
-use crate::files;
+use crate::{files, selectable_text};
 
 #[derive(Debug, Clone)]
 pub enum Message {
@@ -27,6 +30,198 @@ pub enum Message {
     OpenAttachment(String),
     OpenUrl(String),
     OpenWikiLink(String),
+    TextSelection(selectable_text::SelectionEvent),
+    CopySelection,
+    CopySourceSelection,
+}
+
+struct ReadingViewer {
+    selection: selectable_text::SelectionContext,
+}
+
+fn scaled_markdown_settings(theme: Theme, scale: f32) -> markdown::Settings {
+    let settings = markdown::Settings::from(theme);
+    let scale_pixels = |size: iced::Pixels| iced::Pixels(size.0 * scale);
+    markdown::Settings {
+        text_size: scale_pixels(settings.text_size),
+        h1_size: scale_pixels(settings.h1_size),
+        h2_size: scale_pixels(settings.h2_size),
+        h3_size: scale_pixels(settings.h3_size),
+        h4_size: scale_pixels(settings.h4_size),
+        h5_size: scale_pixels(settings.h5_size),
+        h6_size: scale_pixels(settings.h6_size),
+        code_size: scale_pixels(settings.code_size),
+        spacing: scale_pixels(settings.spacing),
+        ..settings
+    }
+}
+
+fn reading_link(url: String) -> Message {
+    url.strip_prefix("cozywiki:")
+        .map(|target| Message::OpenWikiLink(target.to_owned()))
+        .unwrap_or(Message::OpenUrl(url))
+}
+
+fn selectable_plain(
+    text: String,
+    size: impl Into<iced::Pixels>,
+    selection: selectable_text::SelectionContext,
+) -> Element<'static, Message> {
+    let spans = Arc::from([iced::advanced::text::Span::new(text)]);
+    selectable_text::rich(spans, size, selection, reading_link, Message::TextSelection)
+}
+
+fn highlighted_code_spans(
+    code: &str,
+    lines: &[markdown::Text],
+    style: markdown::Style,
+    font: Font,
+) -> Result<Arc<[iced::advanced::text::Span<'static, String, Font>]>, String> {
+    let mut spans = Vec::new();
+    let mut remaining = code;
+
+    for line in lines {
+        let highlighted = line.spans(style);
+        let line_text = highlighted
+            .iter()
+            .map(|span| span.text.as_ref())
+            .collect::<String>();
+        let Some(rest) = remaining.strip_prefix(&line_text) else {
+            return Err("하이라이트된 코드 줄이 원문과 일치하지 않습니다.".into());
+        };
+
+        for highlighted_span in highlighted.iter() {
+            let mut span =
+                iced::advanced::text::Span::new(highlighted_span.text.as_ref().to_owned())
+                    .font(font);
+            span.font = highlighted_span.font.or(Some(font));
+            span.color = highlighted_span.color;
+            spans.push(span);
+        }
+
+        remaining = rest;
+        let line_ending = if remaining.starts_with("\r\n") {
+            Some("\r\n")
+        } else if remaining.starts_with('\n') {
+            Some("\n")
+        } else {
+            None
+        };
+        if let Some(line_ending) = line_ending {
+            spans.push(iced::advanced::text::Span::new(line_ending.to_owned()).font(font));
+            remaining = &remaining[line_ending.len()..];
+        }
+    }
+
+    if !remaining.is_empty() {
+        return Err("하이라이트된 코드 줄이 원문과 일치하지 않습니다.".into());
+    }
+    if spans.is_empty() {
+        spans.push(iced::advanced::text::Span::new(code.to_owned()).font(font));
+    }
+
+    Ok(Arc::from(spans))
+}
+
+fn plain_code_spans(
+    code: &str,
+    font: Font,
+) -> Arc<[iced::advanced::text::Span<'static, String, Font>]> {
+    Arc::from([iced::advanced::text::Span::new(code.to_owned()).font(font)])
+}
+
+impl<'a> markdown::Viewer<'a, Message> for ReadingViewer {
+    fn on_link_click(url: markdown::Uri) -> Message {
+        reading_link(url)
+    }
+
+    fn heading(
+        &self,
+        settings: markdown::Settings,
+        level: &'a markdown::HeadingLevel,
+        text: &'a markdown::Text,
+        index: usize,
+    ) -> Element<'a, Message> {
+        let size = match level {
+            markdown::HeadingLevel::H1 => settings.h1_size,
+            markdown::HeadingLevel::H2 => settings.h2_size,
+            markdown::HeadingLevel::H3 => settings.h3_size,
+            markdown::HeadingLevel::H4 => settings.h4_size,
+            markdown::HeadingLevel::H5 => settings.h5_size,
+            markdown::HeadingLevel::H6 => settings.h6_size,
+        };
+        let heading = selectable_text::rich(
+            text.spans(settings.style),
+            size,
+            self.selection.clone(),
+            Self::on_link_click,
+            Message::TextSelection,
+        );
+        let top = if index > 0 {
+            settings.text_size.0 / 2.0
+        } else {
+            0.0
+        };
+        container(heading)
+            .padding(iced::Padding::default().top(top))
+            .into()
+    }
+
+    fn paragraph(
+        &self,
+        settings: markdown::Settings,
+        text: &markdown::Text,
+    ) -> Element<'a, Message> {
+        selectable_text::rich(
+            text.spans(settings.style),
+            settings.text_size,
+            self.selection.clone(),
+            Self::on_link_click,
+            Message::TextSelection,
+        )
+    }
+
+    fn code_block(
+        &self,
+        settings: markdown::Settings,
+        _language: Option<&'a str>,
+        code: &'a str,
+        lines: &'a [markdown::Text],
+    ) -> Element<'a, Message> {
+        let spans = match highlighted_code_spans(
+            code,
+            lines,
+            settings.style,
+            settings.style.code_block_font,
+        ) {
+            Ok(spans) => spans,
+            Err(error) => {
+                return column![
+                    text(format!("구문 하이라이트 실패: {error}")).size(12),
+                    container(selectable_text::rich(
+                        plain_code_spans(code, settings.style.code_block_font),
+                        settings.code_size,
+                        self.selection.clone(),
+                        Self::on_link_click,
+                        Message::TextSelection,
+                    ))
+                    .padding(settings.code_size / 2)
+                    .class(Theme::code_block())
+                ]
+                .into();
+            }
+        };
+        container(selectable_text::rich(
+            spans,
+            settings.code_size,
+            self.selection.clone(),
+            Self::on_link_click,
+            Message::TextSelection,
+        ))
+        .padding(settings.code_size / 2)
+        .class(Theme::code_block())
+        .into()
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -664,38 +859,65 @@ impl InlineEditor {
             Message::SaveAttachment(_)
             | Message::OpenAttachment(_)
             | Message::OpenUrl(_)
-            | Message::OpenWikiLink(_) => {}
+            | Message::OpenWikiLink(_)
+            | Message::TextSelection(_)
+            | Message::CopySelection => {}
+            Message::CopySourceSelection => {
+                return self
+                    .source_content
+                    .as_ref()
+                    .and_then(text_editor::Content::selection)
+                    .map(iced::clipboard::write)
+                    .unwrap_or_else(Task::none);
+            }
         }
         Task::none()
     }
 
-    pub fn view(&self, reading_mode: bool) -> Element<'_, Message> {
+    pub fn view(
+        &self,
+        reading_mode: bool,
+        has_selection: bool,
+        selection_range: Option<(usize, usize)>,
+        selection_dragging: bool,
+        selection_auto_scroll_speed: f32,
+        font_scale: f32,
+    ) -> Element<'_, Message> {
         if !reading_mode && let Some(source) = &self.source_content {
-            return container(
+            return container(copy_context_menu(
                 text_editor(source)
                     .id("markdown-source-editor")
                     .on_action(Message::SourceEdit)
                     .font(Font::MONOSPACE)
-                    .size(14)
+                    .size(14.0 * font_scale)
                     .padding(12)
                     .height(Length::Fill),
-            )
+                source.selection().is_some(),
+                Message::CopySourceSelection,
+            ))
             .padding([16, 24])
             .width(Length::Fill)
             .height(Length::Fill)
             .into();
         }
 
+        let selection_context = selectable_text::SelectionContext::new(
+            selection_range,
+            selection_dragging,
+            selection_auto_scroll_speed,
+        );
+        let markdown_settings = scaled_markdown_settings(Theme::Dark, font_scale);
         let mut document = column![].spacing(8).padding([32, 40]).width(Length::Fill);
         for (index, block) in self.blocks.iter().enumerate() {
             if self.active == Some(index) && !reading_mode {
-                let height = (self.content.line_count().clamp(2, 20) as f32 * 25.0) + 32.0;
+                let height =
+                    ((self.content.line_count().clamp(2, 20) as f32 * 25.0) + 32.0) * font_scale;
                 let editor = text_editor(&self.content)
                     .id("inline-markdown-editor")
                     .on_action(Message::Edit)
                     .placeholder("마크다운을 입력하세요")
                     .font(Font::with_name("Malgun Gothic"))
-                    .size(16)
+                    .size(16.0 * font_scale)
                     .padding(8)
                     .height(height);
                 let finish = tooltip(
@@ -786,9 +1008,25 @@ impl InlineEditor {
                     } else {
                         &block.source
                     };
-                    text(label).size(16).into()
+                    if reading_mode {
+                        selectable_plain(
+                            label.to_owned(),
+                            16.0 * font_scale,
+                            selection_context.clone(),
+                        )
+                    } else {
+                        text(label).size(16.0 * font_scale).into()
+                    }
+                } else if reading_mode {
+                    markdown::view_with(
+                        &block.rendered,
+                        markdown_settings,
+                        &ReadingViewer {
+                            selection: selection_context.clone(),
+                        },
+                    )
                 } else {
-                    markdown::view(&block.rendered, Theme::Dark).map(move |url| {
+                    markdown::view(&block.rendered, markdown_settings).map(move |url| {
                         url.strip_prefix("cozywiki:")
                             .map(|target| Message::OpenWikiLink(target.to_owned()))
                             .unwrap_or_else(|| {
@@ -802,7 +1040,7 @@ impl InlineEditor {
                 };
                 let rendered = container(rendered).width(Length::Fill).padding([8, 12]);
                 document = if reading_mode {
-                    document.push(rendered)
+                    document.push(reading_context_menu(rendered, has_selection))
                 } else {
                     document.push(mouse_area(rendered).on_press(Message::Select(index)))
                 };
@@ -812,8 +1050,39 @@ impl InlineEditor {
             .width(Length::Fill)
             .max_width(900)
             .center_x(Length::Fill);
-        scrollable(document).height(Length::Fill).into()
+        scrollable(document)
+            .id("reading-document-scroll")
+            .height(Length::Fill)
+            .into()
     }
+}
+
+fn reading_context_menu<'a>(
+    underlay: impl Into<Element<'a, Message>>,
+    has_selection: bool,
+) -> Element<'a, Message> {
+    copy_context_menu(underlay, has_selection, Message::CopySelection)
+}
+
+fn copy_context_menu<'a>(
+    underlay: impl Into<Element<'a, Message>>,
+    has_selection: bool,
+    copy_message: Message,
+) -> Element<'a, Message> {
+    ContextMenu::new(underlay, move || {
+        container(
+            button(text("복사").size(13))
+                .on_press_maybe(has_selection.then(|| copy_message.clone()))
+                .width(Length::Fill)
+                .padding([6, 12])
+                .style(|_, status| crate::chrome_button_style(status, false)),
+        )
+        .width(Length::Fixed(120.0))
+        .padding(4)
+        .style(|_| container::background(color!(0x252526)))
+        .into()
+    })
+    .into()
 }
 
 fn attachment_button(
@@ -861,6 +1130,41 @@ fn split_blocks(source: &str) -> Vec<Block> {
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn syntax_highlighting_preserves_code_and_colors_rust_tokens() {
+        let code = "fn main() {\n    println!(\"hello\");\n}\n";
+        let source = format!("```rust\n{code}```");
+        let (parsed_code, lines) = markdown::parse(&source)
+            .find_map(|item| match item {
+                markdown::Item::CodeBlock { code, lines, .. } => Some((code, lines)),
+                _ => None,
+            })
+            .unwrap();
+        let spans = highlighted_code_spans(
+            &parsed_code,
+            &lines,
+            markdown::Settings::from(Theme::Dark).style,
+            Font::MONOSPACE,
+        )
+        .unwrap();
+        let rendered = spans
+            .iter()
+            .map(|span| span.text.as_ref())
+            .collect::<String>();
+
+        assert_eq!(rendered, parsed_code);
+        assert!(spans.iter().any(|span| span.color.is_some()));
+    }
+
+    #[test]
+    fn markdown_font_scale_updates_body_headings_and_code() {
+        let settings = scaled_markdown_settings(Theme::Dark, 1.5);
+
+        assert_eq!(settings.text_size.0, 24.0);
+        assert_eq!(settings.h1_size.0, 48.0);
+        assert_eq!(settings.code_size.0, 18.0);
+    }
 
     fn select_range(editor: &mut InlineEditor, start: (usize, usize), end: (usize, usize)) {
         editor.content.move_to(text_editor::Cursor {

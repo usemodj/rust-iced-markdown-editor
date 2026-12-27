@@ -2,6 +2,7 @@
 
 mod files;
 mod inline_editor;
+mod selectable_text;
 
 use std::{
     collections::HashSet,
@@ -17,7 +18,7 @@ use iced::{
         text_input, tooltip,
     },
 };
-use iced_aw::{menu, menu_bar};
+use iced_aw::{ContextMenu, menu, menu_bar};
 use iced_fonts::codicon;
 use pulldown_cmark::{Options, Parser, html};
 
@@ -26,6 +27,9 @@ const SIDEBAR_MIN_WIDTH: f32 = 160.0;
 const SIDEBAR_MAX_WIDTH: f32 = 600.0;
 const SIDEBAR_RESIZE_HANDLE_WIDTH: f32 = 6.0;
 const SIDEBAR_RESIZE_GRAB_OFFSET: f32 = SIDEBAR_RESIZE_HANDLE_WIDTH / 2.0;
+const FONT_SCALE_MIN: f32 = 0.6;
+const FONT_SCALE_MAX: f32 = 2.0;
+const FONT_SCALE_STEP: f32 = 0.1;
 
 #[derive(Debug, Clone)]
 struct TreeEntry {
@@ -49,6 +53,16 @@ enum InputKind {
     Rename,
 }
 
+#[derive(Debug, Clone, Copy)]
+enum ExplorerContextAction {
+    Open,
+    NewFile,
+    NewFolder,
+    Rename,
+    Delete,
+    Refresh,
+}
+
 #[derive(Debug, Clone)]
 enum Dialog {
     Input {
@@ -59,6 +73,7 @@ enum Dialog {
         path: PathBuf,
         directory: bool,
     },
+    WikiLinkMatches(Vec<PathBuf>),
     Unsaved {
         pending: Pending,
         path: PathBuf,
@@ -72,12 +87,19 @@ enum Message {
     PickFolder,
     OpenFile(PathBuf),
     SelectTab(PathBuf),
+    SelectWikiLink(PathBuf),
+    SelectExplorerEntry(PathBuf),
+    ExplorerContextAction {
+        path: PathBuf,
+        action: ExplorerContextAction,
+    },
     CloseTab(PathBuf),
     RenameEntry(PathBuf),
     HoverEntry(Option<PathBuf>),
     ToggleSidebar,
     ToggleSourceView,
     ToggleReadingMode,
+    SelectionAutoScrollFrame,
     SelectRoot,
     ToggleFolder(PathBuf),
     NewFile,
@@ -123,6 +145,11 @@ struct App {
     sidebar_width: f32,
     sidebar_resizing: bool,
     reading_mode: bool,
+    reading_selection: Option<String>,
+    reading_selection_range: Option<(usize, usize)>,
+    reading_selection_dragging: bool,
+    reading_selection_auto_scroll_speed: f32,
+    font_scale: f32,
     print_documents: Vec<tempfile::NamedTempFile>,
 }
 
@@ -166,6 +193,11 @@ impl Default for App {
             sidebar_width: 260.0,
             sidebar_resizing: false,
             reading_mode: false,
+            reading_selection: None,
+            reading_selection_range: None,
+            reading_selection_dragging: false,
+            reading_selection_auto_scroll_speed: 0.0,
+            font_scale: 1.0,
             print_documents: Vec::new(),
         }
     }
@@ -174,6 +206,26 @@ impl Default for App {
 impl App {
     fn active_document(&self) -> Option<&Document> {
         self.active.and_then(|index| self.tabs.get(index))
+    }
+
+    fn clear_reading_selection(&mut self) {
+        self.reading_selection = None;
+        self.reading_selection_range = None;
+        self.reading_selection_dragging = false;
+        self.reading_selection_auto_scroll_speed = 0.0;
+    }
+
+    fn copy_reading_selection(&self) -> Option<Task<Message>> {
+        if self.reading_mode {
+            self.reading_selection.clone().map(iced::clipboard::write)
+        } else {
+            None
+        }
+    }
+
+    fn adjust_font_scale(&mut self, delta: f32) {
+        self.font_scale = (((self.font_scale + delta) / FONT_SCALE_STEP).round() * FONT_SCALE_STEP)
+            .clamp(FONT_SCALE_MIN, FONT_SCALE_MAX);
     }
 
     fn finish_document_editing(document: &mut Document) {
@@ -346,12 +398,14 @@ impl App {
             self.active = Some(index);
             self.selected = Some(path.to_path_buf());
             self.image_preview = None;
+            self.clear_reading_selection();
         } else {
             self.status = format!("열린 문서를 찾을 수 없습니다: {}", path.display());
         }
     }
 
     fn open_file(&mut self, path: PathBuf) {
+        self.clear_reading_selection();
         if !files::markdown(&path) {
             self.selected = Some(path.clone());
             if files::is_preview_image(&path) {
@@ -389,6 +443,7 @@ impl App {
     }
 
     fn remove_tab(&mut self, index: usize) {
+        let removes_active = self.active == Some(index);
         let removed = self.tabs.remove(index);
         self.active = match self.active {
             Some(active) if active == index => {
@@ -403,6 +458,9 @@ impl App {
         };
         if self.selected.as_ref() == Some(&removed.path) {
             self.selected = self.active_document().map(|doc| doc.path.clone());
+        }
+        if removes_active {
+            self.clear_reading_selection();
         }
     }
 
@@ -423,6 +481,7 @@ impl App {
                             self.tree = tree;
                             self.tabs.clear();
                             self.active = None;
+                            self.clear_reading_selection();
                             self.image_preview = None;
                             self.status = format!("폴더를 열었습니다: {}", root.display());
                         }
@@ -480,6 +539,7 @@ impl App {
                 if matches!(kind, InputKind::NewFile) {
                     self.tabs.push(Document::new(path.clone(), String::new()));
                     self.active = Some(self.tabs.len() - 1);
+                    self.clear_reading_selection();
                 }
                 self.selected = Some(path.clone());
                 self.refresh_after(format!("생성했습니다: {}", path.display()));
@@ -551,6 +611,7 @@ impl App {
                     | Message::SaveAndContinue
                     | Message::DiscardAndContinue
                     | Message::CancelDialog
+                    | Message::SelectWikiLink(_)
                     | Message::Close
             )
         {
@@ -561,6 +622,53 @@ impl App {
             Message::PickFolder => return self.request(Pending::PickFolder),
             Message::OpenFile(path) => self.open_file(path),
             Message::SelectTab(path) => self.select_tab(&path),
+            Message::SelectWikiLink(path) => {
+                if matches!(
+                    &self.dialog,
+                    Some(Dialog::WikiLinkMatches(paths)) if paths.contains(&path)
+                ) {
+                    self.dialog = None;
+                    self.open_file(path);
+                } else {
+                    self.status = "위키 링크 목록에서 페이지를 선택해 주세요.".into();
+                }
+            }
+            Message::SelectExplorerEntry(path) => {
+                if self.root.as_ref() == Some(&path)
+                    || self.tree.iter().any(|entry| entry.path == path)
+                {
+                    self.selected = Some(path);
+                }
+            }
+            Message::ExplorerContextAction { path, action } => {
+                let is_root = self.root.as_ref() == Some(&path);
+                let is_directory = is_root
+                    || self
+                        .tree
+                        .iter()
+                        .any(|entry| entry.path == path && entry.directory);
+                if !is_root && !self.tree.iter().any(|entry| entry.path == path) {
+                    self.status = "탐색기에서 항목을 찾을 수 없습니다.".into();
+                    return Task::none();
+                }
+                self.selected = Some(path.clone());
+                match action {
+                    ExplorerContextAction::Open if is_directory => {
+                        return self.update(Message::ToggleFolder(path));
+                    }
+                    ExplorerContextAction::Open if !is_root => {
+                        return self.update(Message::OpenFile(path));
+                    }
+                    ExplorerContextAction::Open => {
+                        self.status = "작업 폴더는 파일처럼 열 수 없습니다.".into();
+                    }
+                    ExplorerContextAction::NewFile => return self.update(Message::NewFile),
+                    ExplorerContextAction::NewFolder => return self.update(Message::NewFolder),
+                    ExplorerContextAction::Rename => return self.update(Message::Rename),
+                    ExplorerContextAction::Delete => return self.update(Message::Delete),
+                    ExplorerContextAction::Refresh => return self.update(Message::Refresh),
+                }
+            }
             Message::CloseTab(path) => return self.request(Pending::CloseTab(path)),
             Message::RenameEntry(path) => {
                 if self.tree.iter().any(|entry| entry.path == path) {
@@ -601,6 +709,7 @@ impl App {
             }
             Message::ToggleReadingMode => {
                 if self.active.is_some() {
+                    self.clear_reading_selection();
                     if self.reading_mode {
                         self.reading_mode = false;
                     } else {
@@ -609,6 +718,20 @@ impl App {
                         }
                         self.reading_mode = true;
                     }
+                }
+            }
+            Message::SelectionAutoScrollFrame => {
+                if self.reading_mode
+                    && self.reading_selection_dragging
+                    && self.reading_selection_auto_scroll_speed != 0.0
+                {
+                    return iced::widget::operation::scroll_by(
+                        "reading-document-scroll",
+                        iced::widget::operation::AbsoluteOffset {
+                            x: 0.0,
+                            y: self.reading_selection_auto_scroll_speed,
+                        },
+                    );
                 }
             }
             Message::SelectRoot => self.selected = self.root.clone(),
@@ -750,15 +873,65 @@ impl App {
                                 | inline_editor::Message::OpenAttachment(_)
                                 | inline_editor::Message::OpenUrl(_)
                                 | inline_editor::Message::SaveAttachment(_)
+                                | inline_editor::Message::TextSelection(_)
+                                | inline_editor::Message::CopySelection
                         )
                     {
                         return Task::none();
                     }
+                    if matches!(&action, inline_editor::Message::CopySelection) {
+                        return self.copy_reading_selection().unwrap_or_else(Task::none);
+                    }
+                    if let inline_editor::Message::TextSelection(selection) = &action {
+                        if !self.reading_mode {
+                            return Task::none();
+                        }
+                        match selection {
+                            selectable_text::SelectionEvent::Started(anchor) => {
+                                self.reading_selection = None;
+                                self.reading_selection_range = Some((*anchor, *anchor));
+                                self.reading_selection_dragging = true;
+                                self.reading_selection_auto_scroll_speed = 0.0;
+                            }
+                            selectable_text::SelectionEvent::Changed {
+                                anchor,
+                                extent,
+                                text,
+                            } => {
+                                self.reading_selection_range = Some((*anchor, *extent));
+                                self.reading_selection = (!text.is_empty()).then(|| text.clone());
+                            }
+                            selectable_text::SelectionEvent::Ended => {
+                                self.reading_selection_dragging = false;
+                                self.reading_selection_auto_scroll_speed = 0.0;
+                            }
+                            selectable_text::SelectionEvent::AutoScroll(speed) => {
+                                self.reading_selection_auto_scroll_speed = *speed;
+                            }
+                        }
+                        return Task::none();
+                    }
                     if let inline_editor::Message::OpenWikiLink(target) = &action {
-                        match files::resolve_wikilink(&path, target) {
-                            Ok(target) => self.open_file(target),
+                        let search_root = self.root.as_deref().or_else(|| path.parent());
+                        let result = search_root
+                            .ok_or_else(|| {
+                                std::io::Error::new(
+                                    std::io::ErrorKind::InvalidInput,
+                                    "작업 폴더를 확인할 수 없습니다.",
+                                )
+                            })
+                            .and_then(|root| files::find_wikilink_matches(&path, root, target));
+                        match result {
+                            Ok(mut matches) => match matches.len() {
+                                0 => {
+                                    self.status =
+                                        format!("위키 링크 페이지를 찾지 못했습니다: {target}");
+                                }
+                                1 => self.open_file(matches.remove(0)),
+                                _ => self.dialog = Some(Dialog::WikiLinkMatches(matches)),
+                            },
                             Err(error) => {
-                                self.status = format!("위키 링크를 열지 못했습니다: {error}")
+                                self.status = format!("위키 링크를 열지 못했습니다: {error}");
                             }
                         }
                         return Task::none();
@@ -876,7 +1049,12 @@ impl App {
                 }
             }
             Message::CancelDialog => self.dialog = None,
-            Message::Keyboard(keyboard::Event::KeyPressed { key, modifiers, .. }) => {
+            Message::Keyboard(keyboard::Event::KeyPressed {
+                key,
+                modified_key,
+                modifiers,
+                ..
+            }) => {
                 if self.inline_rename.is_some() {
                     if matches!(
                         key.as_ref(),
@@ -896,7 +1074,16 @@ impl App {
                     return self.update(Message::Inline(path, inline_editor::Message::Finish));
                 }
                 if modifiers.command() {
+                    if let Some(delta) = font_scale_delta(key.as_ref(), modified_key.as_ref()) {
+                        self.adjust_font_scale(delta);
+                        return Task::none();
+                    }
                     match key.as_ref() {
+                        keyboard::Key::Character("c" | "C") if self.reading_mode => {
+                            if let Some(task) = self.copy_reading_selection() {
+                                return task;
+                            }
+                        }
                         keyboard::Key::Character("s" | "S") => {
                             self.save();
                         }
@@ -921,9 +1108,18 @@ impl App {
         } else {
             Subscription::none()
         };
+        let selection_auto_scroll = if self.reading_mode
+            && self.reading_selection_dragging
+            && self.reading_selection_auto_scroll_speed != 0.0
+        {
+            iced::window::frames().map(|_| Message::SelectionAutoScrollFrame)
+        } else {
+            Subscription::none()
+        };
         Subscription::batch([
             keyboard::listen().map(Message::Keyboard),
             sidebar_resize,
+            selection_auto_scroll,
             iced::window::close_requests().map(|_| Message::Close),
         ])
     }
@@ -955,8 +1151,6 @@ impl App {
                 text("M").size(20).color(color!(0x4fc1ff)),
                 bar,
                 space::horizontal(),
-                text("Markdown Studio").size(13).color(color!(0xcccccc)),
-                space::horizontal()
             ]
             .align_y(Alignment::Center)
             .spacing(12),
@@ -986,21 +1180,29 @@ impl App {
                 .unwrap_or(root.as_os_str())
                 .to_string_lossy();
             let selected = self.selected.as_ref() == Some(root);
-            items = items.push(
-                button(
-                    row![
-                        codicon::chevron_down().size(14),
-                        codicon::folder_opened().size(16).color(color!(0xdcb67a)),
-                        text(label).size(13),
-                    ]
-                    .spacing(4)
-                    .align_y(Alignment::Center),
-                )
-                .on_press(Message::SelectRoot)
-                .width(Length::Fill)
-                .padding([6, 10])
-                .style(move |_, status| chrome_button_style(status, selected)),
-            );
+            let root_button = button(
+                row![
+                    codicon::chevron_down().size(14),
+                    codicon::folder_opened().size(16).color(color!(0xdcb67a)),
+                    text(label).size(13),
+                ]
+                .spacing(4)
+                .align_y(Alignment::Center),
+            )
+            .on_press(Message::SelectRoot)
+            .width(Length::Fill)
+            .padding([6, 10])
+            .style(move |_, status| chrome_button_style(status, selected));
+            let root_area = mouse_area(root_button).on_right_press(Message::SelectRoot);
+            items = items.push(explorer_context_menu(
+                root_area,
+                root.clone(),
+                vec![
+                    ("새 파일", ExplorerContextAction::NewFile),
+                    ("새 폴더", ExplorerContextAction::NewFolder),
+                    ("새로고침", ExplorerContextAction::Refresh),
+                ],
+            ));
             for entry in &self.tree {
                 let name = entry.path.file_name().unwrap_or_default().to_string_lossy();
                 let label: Element<'_, Message> = match &self.inline_rename {
@@ -1042,38 +1244,61 @@ impl App {
                 };
                 let selected = self.selected.as_ref() == Some(&entry.path);
                 let hovered = self.hovered_entry.as_ref() == Some(&entry.path);
-                items = items.push(
-                    mouse_area(
-                        container(
-                            row![
-                                space::horizontal().width(14.0 * (entry.depth + 1) as f32),
-                                chevron,
-                                icon.size(16),
-                                label,
-                            ]
-                            .spacing(4)
-                            .align_y(Alignment::Center),
-                        )
-                        .width(Length::Fill)
-                        .padding([4, 10])
-                        .style(move |_| container::Style {
-                            background: if hovered {
-                                Some(color!(0x454545).into())
-                            } else if selected {
-                                Some(color!(0x37373d).into())
-                            } else {
-                                None
-                            },
-                            text_color: Some(color!(0xcccccc)),
-                            ..container::Style::default()
-                        }),
+                let entry_area = mouse_area(
+                    container(
+                        row![
+                            space::horizontal().width(14.0 * (entry.depth + 1) as f32),
+                            chevron,
+                            icon.size(16),
+                            label,
+                        ]
+                        .spacing(4)
+                        .align_y(Alignment::Center),
                     )
-                    .on_press(message)
-                    .on_double_click(Message::RenameEntry(entry.path.clone()))
-                    .on_enter(Message::HoverEntry(Some(entry.path.clone())))
-                    .on_exit(Message::HoverEntry(None))
-                    .interaction(iced::mouse::Interaction::Pointer),
-                );
+                    .width(Length::Fill)
+                    .padding([4, 10])
+                    .style(move |_| container::Style {
+                        background: if hovered {
+                            Some(color!(0x454545).into())
+                        } else if selected {
+                            Some(color!(0x37373d).into())
+                        } else {
+                            None
+                        },
+                        text_color: Some(color!(0xcccccc)),
+                        ..container::Style::default()
+                    }),
+                )
+                .on_press(message)
+                .on_double_click(Message::RenameEntry(entry.path.clone()))
+                .on_right_press(Message::SelectExplorerEntry(entry.path.clone()))
+                .on_enter(Message::HoverEntry(Some(entry.path.clone())))
+                .on_exit(Message::HoverEntry(None))
+                .interaction(iced::mouse::Interaction::Pointer);
+                let actions = if entry.directory {
+                    vec![
+                        ("펼치기/접기", ExplorerContextAction::Open),
+                        ("새 파일", ExplorerContextAction::NewFile),
+                        ("새 폴더", ExplorerContextAction::NewFolder),
+                        ("이름 변경", ExplorerContextAction::Rename),
+                        ("삭제", ExplorerContextAction::Delete),
+                        ("새로고침", ExplorerContextAction::Refresh),
+                    ]
+                } else {
+                    vec![
+                        ("열기", ExplorerContextAction::Open),
+                        ("새 파일", ExplorerContextAction::NewFile),
+                        ("새 폴더", ExplorerContextAction::NewFolder),
+                        ("이름 변경", ExplorerContextAction::Rename),
+                        ("삭제", ExplorerContextAction::Delete),
+                        ("새로고침", ExplorerContextAction::Refresh),
+                    ]
+                };
+                items = items.push(explorer_context_menu(
+                    entry_area,
+                    entry.path.clone(),
+                    actions,
+                ));
             }
         } else {
             items = items.push(
@@ -1282,7 +1507,14 @@ impl App {
             }
         } else if let Some(doc) = self.active_document() {
             doc.content
-                .view(reading_mode)
+                .view(
+                    reading_mode,
+                    self.reading_selection.is_some(),
+                    self.reading_selection_range,
+                    self.reading_selection_dragging,
+                    self.reading_selection_auto_scroll_speed,
+                    self.font_scale,
+                )
                 .map(move |message| Message::Inline(doc.path.clone(), message))
         } else {
             container(
@@ -1463,6 +1695,31 @@ impl App {
             ]
             .spacing(8)
             .into(),
+            Dialog::WikiLinkMatches(paths) => {
+                let mut choices = column![].spacing(4);
+                for path in paths {
+                    let label = self
+                        .root
+                        .as_ref()
+                        .and_then(|root| path.strip_prefix(root).ok())
+                        .unwrap_or(path)
+                        .display()
+                        .to_string();
+                    choices = choices.push(
+                        button(text(label).size(14))
+                            .on_press(Message::SelectWikiLink(path.clone()))
+                            .width(Length::Fill)
+                            .padding(6),
+                    );
+                }
+                column![
+                    text("같은 이름의 페이지가 여러 개 있습니다. 열 페이지를 선택하세요.").size(16),
+                    scrollable(choices).height(240),
+                    button("취소").on_press(Message::CancelDialog),
+                ]
+                .spacing(8)
+                .into()
+            }
             Dialog::Unsaved { path, .. } => column![
                 text(format!("저장하지 않은 변경이 있습니다: {}", path.display())).size(17),
                 row![
@@ -1481,6 +1738,21 @@ impl App {
             .style(container::rounded_box)
             .into()
     }
+}
+
+fn font_scale_delta(key: keyboard::Key<&str>, modified_key: keyboard::Key<&str>) -> Option<f32> {
+    for key in [modified_key, key] {
+        match key {
+            keyboard::Key::Character("+") | keyboard::Key::Character("=") => {
+                return Some(FONT_SCALE_STEP);
+            }
+            keyboard::Key::Character("-") | keyboard::Key::Character("−") => {
+                return Some(-FONT_SCALE_STEP);
+            }
+            _ => {}
+        }
+    }
+    None
 }
 
 fn parse_browser_url(target: &str) -> Result<url::Url, String> {
@@ -1625,6 +1897,34 @@ fn menu_button<'a>(label: &'a str, message: Message) -> iced::widget::Button<'a,
     button(text(label).size(14))
         .width(Length::Fill)
         .on_press(message)
+}
+
+fn explorer_context_menu<'a>(
+    underlay: impl Into<Element<'a, Message>>,
+    path: PathBuf,
+    actions: Vec<(&'static str, ExplorerContextAction)>,
+) -> Element<'a, Message> {
+    ContextMenu::new(underlay, move || {
+        let mut menu = column![].spacing(2);
+        for (label, action) in &actions {
+            menu = menu.push(
+                button(text(*label).size(13))
+                    .on_press(Message::ExplorerContextAction {
+                        path: path.clone(),
+                        action: *action,
+                    })
+                    .width(Length::Fill)
+                    .padding([6, 12])
+                    .style(|_, status| chrome_button_style(status, false)),
+            );
+        }
+        container(menu)
+            .width(Length::Fixed(160.0))
+            .padding(4)
+            .style(|_| container::background(color!(0x252526)))
+            .into()
+    })
+    .into()
 }
 
 fn app_icon() -> Result<iced::window::Icon, Box<dyn std::error::Error>> {
@@ -1838,6 +2138,95 @@ mod tests {
         assert!(!document.content.is_editing());
         assert_eq!(document.content.markdown(), " draftOther page");
         assert!(document.dirty());
+    }
+
+    #[test]
+    fn command_plus_and_minus_adjust_document_font_scale() {
+        let mut app = App::default();
+        let key_event = |character: &str, modifiers| keyboard::Event::KeyPressed {
+            key: keyboard::Key::Character(character.into()),
+            modified_key: keyboard::Key::Character(character.into()),
+            physical_key: keyboard::key::Physical::Code(if character == "-" {
+                keyboard::key::Code::Minus
+            } else {
+                keyboard::key::Code::Equal
+            }),
+            location: keyboard::Location::Standard,
+            modifiers,
+            text: None,
+            repeat: false,
+        };
+
+        let _ = app.update(Message::Keyboard(key_event(
+            "+",
+            keyboard::Modifiers::COMMAND,
+        )));
+        assert!((app.font_scale - 1.1).abs() < f32::EPSILON);
+        let _ = app.update(Message::Keyboard(key_event(
+            "-",
+            keyboard::Modifiers::COMMAND,
+        )));
+        assert!((app.font_scale - 1.0).abs() < f32::EPSILON);
+
+        let _ = app.update(Message::Keyboard(key_event("+", keyboard::Modifiers::NONE)));
+        assert!((app.font_scale - 1.0).abs() < f32::EPSILON);
+
+        for _ in 0..30 {
+            app.adjust_font_scale(FONT_SCALE_STEP);
+        }
+        assert_eq!(app.font_scale, FONT_SCALE_MAX);
+        for _ in 0..40 {
+            app.adjust_font_scale(-FONT_SCALE_STEP);
+        }
+        assert_eq!(app.font_scale, FONT_SCALE_MIN);
+    }
+
+    #[test]
+    fn reading_selection_is_copyable_and_cleared_when_context_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = dir.path().join("first.md");
+        let second = dir.path().join("second.md");
+        fs::write(&first, "첫 번째").unwrap();
+        fs::write(&second, "두 번째").unwrap();
+        let mut app = opened_app(dir.path(), &first);
+        app.open_file(second.clone());
+        let _ = app.update(Message::ToggleReadingMode);
+
+        let _ = app.update(Message::Inline(
+            second.clone(),
+            inline_editor::Message::TextSelection(selectable_text::SelectionEvent::Started(0)),
+        ));
+        let _ = app.update(Message::Inline(
+            second.clone(),
+            inline_editor::Message::TextSelection(selectable_text::SelectionEvent::Changed {
+                anchor: 0,
+                extent: "두 번째".len(),
+                text: "두 번째".into(),
+            }),
+        ));
+        assert_eq!(app.reading_selection.as_deref(), Some("두 번째"));
+        assert_eq!(app.reading_selection_range, Some((0, "두 번째".len())));
+        assert!(app.copy_reading_selection().is_some());
+
+        let _ = app.update(Message::SelectTab(first.clone()));
+        assert_eq!(app.reading_selection, None);
+
+        let _ = app.update(Message::Inline(
+            first.clone(),
+            inline_editor::Message::TextSelection(selectable_text::SelectionEvent::Started(0)),
+        ));
+        let _ = app.update(Message::Inline(
+            first,
+            inline_editor::Message::TextSelection(selectable_text::SelectionEvent::Changed {
+                anchor: 0,
+                extent: "선택".len(),
+                text: "선택".into(),
+            }),
+        ));
+        assert_eq!(app.reading_selection.as_deref(), Some("선택"));
+        let _ = app.update(Message::ToggleReadingMode);
+        assert_eq!(app.reading_selection, None);
+        assert!(app.copy_reading_selection().is_none());
     }
 
     #[test]
@@ -2129,6 +2518,47 @@ mod tests {
     }
 
     #[test]
+    fn explorer_context_actions_use_the_targeted_item() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("docs");
+        let file = dir.path().join("note.md");
+        fs::create_dir(&folder).unwrap();
+        fs::write(&file, "").unwrap();
+        let mut app = App {
+            root: Some(dir.path().to_path_buf()),
+            ..App::default()
+        };
+        app.refresh().unwrap();
+
+        let _ = app.update(Message::ExplorerContextAction {
+            path: folder.clone(),
+            action: ExplorerContextAction::NewFile,
+        });
+        assert_eq!(app.selected.as_ref(), Some(&folder));
+        assert!(matches!(
+            &app.dialog,
+            Some(Dialog::Input {
+                kind: InputKind::NewFile,
+                ..
+            })
+        ));
+
+        let _ = app.update(Message::CancelDialog);
+        let _ = app.update(Message::ExplorerContextAction {
+            path: file.clone(),
+            action: ExplorerContextAction::Rename,
+        });
+        assert_eq!(app.selected.as_ref(), Some(&file));
+        assert!(matches!(
+            &app.dialog,
+            Some(Dialog::Input {
+                kind: InputKind::Rename,
+                ..
+            })
+        ));
+    }
+
+    #[test]
     fn inline_rename_commits_file_changes() {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("note.md");
@@ -2264,6 +2694,41 @@ mod tests {
         ));
 
         assert_eq!(app.active_document().unwrap().path, target);
+        assert_eq!(app.tabs.len(), 2);
+    }
+
+    #[test]
+    fn ambiguous_wikilinks_show_matches_and_open_the_selected_page() {
+        let dir = tempfile::tempdir().unwrap();
+        let current = dir.path().join("current.md");
+        let first_folder = dir.path().join("first");
+        let second_folder = dir.path().join("second");
+        fs::create_dir(&first_folder).unwrap();
+        fs::create_dir(&second_folder).unwrap();
+        let first = first_folder.join("target.md");
+        let second = second_folder.join("target.md");
+        fs::write(&current, "[[target]]").unwrap();
+        fs::write(&first, "first").unwrap();
+        fs::write(&second, "second").unwrap();
+        let mut app = opened_app(dir.path(), &current);
+
+        let _ = app.update(Message::Inline(
+            current,
+            inline_editor::Message::OpenWikiLink("target".into()),
+        ));
+
+        assert!(matches!(
+            &app.dialog,
+            Some(Dialog::WikiLinkMatches(paths)) if paths == &[first.clone(), second.clone()]
+        ));
+        assert_eq!(
+            app.active_document().unwrap().path,
+            dir.path().join("current.md")
+        );
+
+        let _ = app.update(Message::SelectWikiLink(second.clone()));
+        assert!(app.dialog.is_none());
+        assert_eq!(app.active_document().unwrap().path, second);
         assert_eq!(app.tabs.len(), 2);
     }
 
