@@ -1942,15 +1942,23 @@ fn app_icon() -> Result<iced::window::Icon, Box<dyn std::error::Error>> {
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let window_settings = iced::window::Settings {
+        icon: Some(app_icon()?),
+        ..iced::window::Settings::default()
+    };
+    #[cfg(target_os = "linux")]
+    let window_settings = {
+        let mut settings = window_settings;
+        settings.platform_specific.application_id = "cozysoft-markdown-studio".into();
+        settings
+    };
+
     iced::application(App::default, App::update, App::view)
         .title("Markdown Studio")
         .theme(Theme::Dark)
         .default_font(Font::with_name("Malgun Gothic"))
         .font(iced_fonts::CODICON_FONT_BYTES)
-        .window(iced::window::Settings {
-            icon: Some(app_icon()?),
-            ..iced::window::Settings::default()
-        })
+        .window(window_settings)
         .window_size(iced::Size::new(1000.0, 640.0))
         .exit_on_close_request(false)
         .subscription(App::subscription)
