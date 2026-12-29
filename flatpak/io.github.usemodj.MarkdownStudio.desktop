@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Markdown Studio
+Comment=Block-based Markdown editor
+Exec=markdown-studio
+Icon=io.github.usemodj.MarkdownStudio
+Terminal=false
+Categories=Office;TextEditor;
+StartupWMClass=io.github.usemodj.MarkdownStudio

@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>io.github.usemodj.MarkdownStudio</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <name>Markdown Studio</name>
+  <summary>Block-based Markdown editor</summary>
+  <description>
+    <p>Edit Markdown documents by block with an inline preview and a folder explorer.</p>
+    <p>Organize documents with wiki links and local attachments.</p>
+  </description>
+  <launchable type="desktop-id">io.github.usemodj.MarkdownStudio.desktop</launchable>
+  <url type="homepage">https://github.com/usemodj/rust-iced-markdown-editor</url>
+</component>

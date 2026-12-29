@@ -1949,7 +1949,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     #[cfg(target_os = "linux")]
     let window_settings = {
         let mut settings = window_settings;
-        settings.platform_specific.application_id = "cozysoft-markdown-studio".into();
+        settings.platform_specific.application_id =
+            std::env::var("FLATPAK_ID").unwrap_or_else(|_| "cozysoft-markdown-studio".into());
         settings
     };
 

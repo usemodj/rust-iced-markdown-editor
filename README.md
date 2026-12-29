@@ -15,6 +15,31 @@ Linux Wayland는 창 아이콘 설정을 무시하므로, 앱 메뉴와 도크�
 `sh scripts/install-linux-desktop.sh`를 실행하세요. 이 스크립트는 릴리스 실행 파일과
 아이콘, 사용자별 데스크톱 런처를 설치합니다.
 
+### Linux Flatpak 빌드
+
+Flatpak, Flatpak Builder, Rust와 Cargo가 필요합니다. Flathub 원격 저장소가
+설정되어 있어야 하며, 처음에는 인터넷 연결이 필요합니다.
+
+```sh
+flatpak install --user flathub org.freedesktop.Platform//25.08 \
+  org.freedesktop.Sdk//25.08 org.freedesktop.Sdk.Extension.rust-stable//25.08
+cargo vendor --locked .flatpak-vendor
+flatpak-builder --user --disable-rofiles-fuse --install --force-clean --repo=.flatpak-repo \
+  .flatpak-build flatpak/io.github.usemodj.MarkdownStudio.json
+flatpak run io.github.usemodj.MarkdownStudio
+```
+
+명령은 프로젝트 루트에서 실행하세요. `cargo vendor`는 Cargo.lock에 고정된
+의존성을 준비하며, Flatpak 빌드 자체는 오프라인으로 진행됩니다. 의존성이
+변경되면 `cargo vendor --locked .flatpak-vendor`를 다시 실행하세요.
+`--force-clean`은 빌드 디렉터리 `.flatpak-build`를 지우고 다시 만듭니다.
+`--disable-rofiles-fuse`는 FUSE 마운트 권한이 없는 환경에서도 빌드할 수 있게 합니다.
+
+Flatpak 앱은 작업 폴더와 첨부 파일을 읽고 저장하기 위해 홈 디렉터리 전체에
+접근할 수 있습니다. 파일 선택기와 외부 앱으로 링크·첨부 파일을 여는 기능에는
+데스크톱의 XDG 포털이 필요합니다. 제거하려면
+`flatpak uninstall --user io.github.usemodj.MarkdownStudio`를 실행하세요.
+
 ## 사용법
 
 1. 상단 **파일 > 폴더 열기**에서 작업 폴더를 선택합니다.
